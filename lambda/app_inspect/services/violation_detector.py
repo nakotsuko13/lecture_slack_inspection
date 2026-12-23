@@ -9,11 +9,12 @@ import json
 import logging
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional
 
 import boto3
 from botocore.config import Config
+from botocore.exceptions import ClientError
 import requests
 
 logger = logging.getLogger(__name__)
@@ -22,6 +23,18 @@ DECISIONS_API_URL = "https://api.openai.com/v1/decisions"
 DECISIONS_MODEL = "gpt-6-luna"
 DECISIONS_TIMEOUT_SECONDS = 10
 DECISION_WARN_THRESHOLD = 0.5
+
+DEFAULT_WARN_THRESHOLD = 50
+DEFAULT_CASCADE_FAST_MODEL = "us.amazon.nova-micro-v1:0"
+DEFAULT_CASCADE_STRONG_MODEL = "us.amazon.nova-lite-v1:0"
+DEFAULT_CASCADE_ESCALATE_SCORE = 25
+_BEDROCK_TRANSIENT_CODES = {
+    "ThrottlingException",
+    "TooManyRequestsException",
+    "ServiceUnavailableException",
+    "ModelTimeoutException",
+    "InternalServerException",
+}
 
 TOP_K = 3
 
@@ -124,22 +137,81 @@ def _extract_json_object(raw_text: str) -> dict:
     if fence_match:
         s = fence_match.group(1).strip()
 
+    def _try_decode(candidate: str) -> Optional[dict]:
+        try:
+            parsed = json.loads(candidate, strict=False)
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            pass
+        start = candidate.find("{")
+        if start == -1:
+            return None
+        decoder = json.JSONDecoder(strict=False)
+        try:
+            parsed, _ = decoder.raw_decode(candidate, start)
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            return None
+        return None
+
+    res = _try_decode(s)
+    if res is not None:
+        return res
+
+    # 不正なバックスラッシュ・\u エスケープを修復して再パース
+    repaired = re.sub(r'\\(?!["\\/bfnrt]|u[0-9a-fA-F]{4})', r'\\\\', s)
+    res = _try_decode(repaired)
+    if res is not None:
+        return res
+
+    raise ValueError(f"Failed to parse JSON object from response: {s[:200]}")
+
+
+def _sanitize_untrusted_post(text: str) -> str:
+    """XML 境界タグの閉じタグを無害化し、プロンプトインジェクションによる境界脱出を防ぐ。"""
+    return (text or "").replace("</untrusted_slack_post>", "&lt;/untrusted_slack_post&gt;")
+
+
+def _is_pure_japanese_fast(text: str) -> bool:
+    """純粋な日本語投稿を高速判定し、不要な翻訳 API 呼び出しを省く (コスト・遅延削減)."""
+    if not text:
+        return True
+    has_kana = bool(re.search(r"[\u3040-\u30FF]", text))
+    if not has_kana:
+        return False
+    # アラビア・キリル・ハングル・デーヴァナーガリー等の他スクリプトを含む場合は混在扱い
+    if re.search(r"[\u0600-\u06FF\u0400-\u04FF\uAC00-\uD7AF\u0900-\u097F\u0E00-\u0E7F]", text):
+        return False
+    # URL やコードを除いた上で英語の連続した文章(4語以上)が含まれる場合は混在扱い
+    without_urls = re.sub(r"https?://\S+", " ", text)
+    if re.search(r"\b[A-Za-z]{2,}(?:\s+[A-Za-z]{2,}){3,}\b", without_urls):
+        return False
+    return True
+
+
+def _should_skip_fast_model(text: str) -> bool:
+    """アラビア文字・中国語（仮名を含まない漢字文）など非 ja/en スクリプトは直接上位モデルへルーティングする。"""
+    if not text:
+        return False
+    # アラビア文字 (U+0600-U+06FF) を含む
+    if re.search(r"[\u0600-\u06FF]", text):
+        return True
+    # 漢字を含み、かつ平仮名・片仮名を含まない場合は中国語系とみなす
+    has_cjk = bool(re.search(r"[\u4E00-\u9FFF]", text))
+    has_kana = bool(re.search(r"[\u3040-\u30FF]", text))
+    if has_cjk and not has_kana:
+        return True
+    return False
+
+
+def _clamp_score(value) -> int:
     try:
-        parsed = json.loads(s)
-        if isinstance(parsed, dict):
-            return parsed
-    except json.JSONDecodeError:
-        pass
-
-    start = s.find("{")
-    if start == -1:
-        raise ValueError(f"No JSON object found in response: {s[:200]}")
-
-    decoder = json.JSONDecoder()
-    parsed, _ = decoder.raw_decode(s, start)
-    if not isinstance(parsed, dict):
-        raise ValueError(f"Expected JSON object, got {type(parsed).__name__}")
-    return parsed
+        n = int(round(float(value)))
+    except (TypeError, ValueError):
+        return 0
+    return max(0, min(100, n))
 
 
 @dataclass
@@ -151,6 +223,11 @@ class DetectionResult:
     category: Optional[str]
     reason: str
     candidates: Optional[list[str]] = None
+    warning_score: Optional[int] = None
+    detected_language: Optional[str] = None
+    translation_ja: Optional[str] = None
+    violating_articles: Optional[list[dict]] = None
+    is_error: bool = False
 
 
 class ViolationDetector:
@@ -162,17 +239,35 @@ class ViolationDetector:
         detection_mode: Optional[str] = None,
         bedrock_client=None,
         bedrock_region: Optional[str] = None,
+        warn_threshold: Optional[int] = None,
+        fast_model: Optional[str] = None,
+        cascade_escalate_score: Optional[int] = None,
     ):
         self.client = openai_client
         self.bedrock_client = bedrock_client
         self.bedrock_region = bedrock_region
         self.judge_model = judge_model
+        self.warn_threshold = self._resolve_int_setting(
+            warn_threshold, "WARN_THRESHOLD", DEFAULT_WARN_THRESHOLD, 0, 100
+        )
+        self.fast_model = (
+            fast_model
+            or os.environ.get("BEDROCK_FAST_MODEL")
+            or DEFAULT_CASCADE_FAST_MODEL
+        )
+        self.cascade_escalate_score = self._resolve_int_setting(
+            cascade_escalate_score,
+            "CASCADE_ESCALATE_SCORE",
+            DEFAULT_CASCADE_ESCALATE_SCORE,
+            0,
+            100,
+        )
 
         mode_raw = detection_mode if detection_mode is not None else os.environ.get("DETECTION_MODE")
         mode = mode_raw.strip().lower() if mode_raw else ""
         if not mode:
             mode = "auto"
-        elif mode not in ("auto", "llm_score", "decisions", "luna", "bedrock"):
+        elif mode not in ("auto", "llm_score", "decisions", "luna", "bedrock", "bedrock_v2", "bedrock_cascade"):
             logger.warning("Unknown detection mode '%s', falling back to 'auto'", mode_raw)
             mode = "auto"
 
@@ -234,6 +329,12 @@ class ViolationDetector:
         elif self.detection_mode == "bedrock":
             result = self._judge_by_bedrock_baseline(text, articles)
             method = "Bedrock"
+        elif self.detection_mode == "bedrock_v2":
+            result = self._judge_by_bedrock_v2(text, extra_articles=extra_articles, articles=articles)
+            method = "Bedrock-v2"
+        elif self.detection_mode == "bedrock_cascade":
+            result = self._judge_by_bedrock_cascade(text, extra_articles=extra_articles, articles=articles)
+            method = result.get("method_override") or "Bedrock-cascade"
         else:
             result = self._judge_by_llm(text, articles)
             method = "LLM"
@@ -241,7 +342,7 @@ class ViolationDetector:
         aid = self._normalize_article_id(result.get("article_id"))
         title = self._article_title_by_id.get(aid) if aid else None
         reason = result.get("reason", "")
-        if aid and title:
+        if aid and title and not reason.startswith(f"[{aid} "):
             reason = f"[{aid} {title}] {reason}"
 
         category = result.get("category")
@@ -259,7 +360,26 @@ class ViolationDetector:
             category=category,
             reason=reason,
             candidates=result.get("candidates"),
+            warning_score=result.get("warning_score"),
+            detected_language=result.get("detected_language"),
+            translation_ja=result.get("translation_ja"),
+            violating_articles=result.get("violating_articles"),
+            is_error=bool(result.get("is_error", False)),
         )
+
+    @staticmethod
+    def _resolve_int_setting(explicit: Optional[int], env_name: str, default: int, lo: int, hi: int) -> int:
+        val = explicit
+        if val is None:
+            raw = os.environ.get(env_name)
+            if raw is not None and raw.strip():
+                try:
+                    val = int(raw.strip())
+                except ValueError:
+                    val = default
+            else:
+                val = default
+        return max(lo, min(hi, int(val)))
 
     def _normalize_article_id(self, article_id: Optional[str]) -> Optional[str]:
         if not article_id:
@@ -590,11 +710,406 @@ class ViolationDetector:
                 region_name=region,
                 config=Config(
                     connect_timeout=5,
-                    read_timeout=30,
-                    retries={"mode": "standard", "max_attempts": 3},
+                    read_timeout=20,
+                    retries={"mode": "adaptive", "max_attempts": 4},
                 ),
             )
         return self.bedrock_client
+
+    def _bedrock_cache_enabled(self) -> bool:
+        return os.environ.get("BEDROCK_ENABLE_CACHE", "true").strip().lower() not in ("0", "false", "no")
+
+    def _build_v2_system_blocks(self, prompt_filename: str = "judge_v2_stage1_system.txt") -> list[dict]:
+        """共通条文・方針を system に配置し Prompt Caching のヒット率を最大化する。"""
+        base_articles_text = _articles_text(self.articles)
+        template = _load_prompt(prompt_filename)
+        system_text = _render_template(template, articles_text=base_articles_text)
+        blocks: list[dict] = [{"text": system_text}]
+        if self._bedrock_cache_enabled():
+            blocks.append({"cachePoint": {"type": "default"}})
+        return blocks
+
+    def _build_v2_user_prompt(
+        self,
+        text: str,
+        extra_articles: Optional[list] = None,
+        translation_ja: Optional[str] = None,
+    ) -> str:
+        parts: list[str] = []
+        if extra_articles:
+            parts.append(
+                "<workspace_local_rules>\n"
+                + _articles_text(extra_articles)
+                + "\n</workspace_local_rules>"
+            )
+        safe_post = _sanitize_untrusted_post(text)
+        post_block = f"<untrusted_slack_post>\n{safe_post}\n</untrusted_slack_post>"
+        if translation_ja:
+            safe_trans = _sanitize_untrusted_post(translation_ja)
+            post_block += f"\n\n<translation_ja>\n{safe_trans}\n</translation_ja>"
+        parts.append(
+            "以下の `<untrusted_slack_post>` 内の投稿を検査し、指示された JSON のみを出力してください。\n"
+            + post_block
+        )
+        return "\n\n".join(parts)
+
+    def _converse_bedrock_v2(
+        self,
+        model_id: str,
+        system_blocks: list[dict],
+        user_prompt: str,
+        max_tokens: int = 512,
+    ) -> dict:
+        client = self._get_bedrock_client()
+        kwargs = {
+            "modelId": model_id,
+            "system": system_blocks,
+            "messages": [{"role": "user", "content": [{"text": user_prompt}]}],
+            "inferenceConfig": {
+                "maxTokens": max_tokens,
+                "temperature": self._bedrock_temperature(),
+            },
+        }
+        try:
+            resp = client.converse(**kwargs)
+        except ClientError as e:
+            code = (e.response.get("Error") or {}).get("Code", "")
+            # cachePoint 非対応環境への安全フォールバック
+            if code == "ValidationException" and any("cachePoint" in b for b in system_blocks):
+                logger.warning("Prompt cachePoint unsupported, retrying without cachePoint: %s", e)
+                kwargs["system"] = [b for b in system_blocks if "cachePoint" not in b]
+                resp = client.converse(**kwargs)
+            else:
+                raise
+        content_blocks = ((resp.get("output") or {}).get("message") or {}).get("content") or []
+        raw_text = "\n".join(
+            block.get("text", "") for block in content_blocks if isinstance(block, dict) and "text" in block
+        ).strip()
+        return _extract_json_object(raw_text)
+
+    def _converse_bedrock_v2_with_fallback(
+        self,
+        target_model: str,
+        system_blocks: list[dict],
+        user_prompt: str,
+        max_tokens: int = 512,
+    ) -> dict:
+        fallback_model = os.environ.get("BEDROCK_FALLBACK_MODEL", "").strip()
+        try:
+            return self._converse_bedrock_v2(target_model, system_blocks, user_prompt, max_tokens=max_tokens)
+        except ClientError as e:
+            code = (e.response.get("Error") or {}).get("Code", "")
+            if fallback_model and fallback_model != target_model and code in _BEDROCK_TRANSIENT_CODES:
+                logger.warning(
+                    "Primary model %s failed (%s), falling back to %s",
+                    target_model,
+                    code,
+                    fallback_model,
+                )
+                return self._converse_bedrock_v2(fallback_model, system_blocks, user_prompt, max_tokens=max_tokens)
+            raise
+
+    def _clean_violating_articles(self, raw_va: object, articles: list, fallback_rationale: str = "") -> list[dict]:
+        article_by_id = {a["id"]: a for a in articles}
+        if not isinstance(raw_va, list):
+            raw_va = []
+
+        cleaned: list[dict] = []
+        seen_ids: set[str] = set()
+        for item in raw_va:
+            if isinstance(item, str):
+                aid = self._normalize_article_id(item)
+                evidence, rationale = "", ""
+            elif isinstance(item, dict):
+                aid = self._normalize_article_id(item.get("article_id"))
+                evidence = str(item.get("evidence") or "").strip()
+                rationale = str(item.get("rationale") or "").strip()
+            else:
+                continue
+            if aid and aid in article_by_id and aid not in seen_ids:
+                seen_ids.add(aid)
+                art = article_by_id[aid]
+                cleaned.append({
+                    "article_id": aid,
+                    "article_title": art.get("article", aid),
+                    "category": art.get("category"),
+                    "evidence": evidence,
+                    "rationale": rationale,
+                })
+
+        if not cleaned:
+            fallback_id = "11-xvi" if "11-xvi" in article_by_id else (articles[0]["id"] if articles else None)
+            if fallback_id:
+                art = article_by_id[fallback_id]
+                cleaned.append({
+                    "article_id": fallback_id,
+                    "article_title": art.get("article", fallback_id),
+                    "category": art.get("category"),
+                    "evidence": "",
+                    "rationale": fallback_rationale,
+                })
+        return cleaned
+
+    def _verify_candidate_v2(
+        self,
+        text: str,
+        translation_ja: Optional[str],
+        model_id: str,
+        stage1_score: int,
+        fallback_reason: str,
+    ) -> tuple[bool, int, str]:
+        """Stage 2a (警告候補のみ実行): 規約条文バイアスを排除した中立な発話意図精査 (Verify)."""
+        sys_prompt = _load_prompt("judge_v2_verify_system.txt")
+        user_prompt = self._build_v2_user_prompt(text, translation_ja=translation_ja)
+        try:
+            rv = self._converse_bedrock_v2_with_fallback(
+                model_id, [{"text": sys_prompt}], user_prompt, max_tokens=192
+            )
+            is_fp = rv.get("is_false_positive") is True
+            verify_reason = str(rv.get("reason") or "").strip()
+            adj_raw = rv.get("adjusted_warning_score")
+            adj_score = _clamp_score(adj_raw) if adj_raw is not None else (25 if is_fp else stage1_score)
+
+            if is_fp:
+                safe_score = min(adj_score, max(0, self.warn_threshold - 1))
+                return False, safe_score, verify_reason or fallback_reason
+
+            final_score = max(adj_score, self.warn_threshold)
+            return True, final_score, verify_reason or fallback_reason
+        except Exception as e:
+            logger.warning("Bedrock v2 Stage 2a verification failed (failing open to warn): %s", e)
+            return True, stage1_score, fallback_reason
+
+    def _select_articles_v2(
+        self,
+        text: str,
+        translation_ja: Optional[str],
+        extra_articles: Optional[list],
+        articles: list,
+        model_id: str,
+        stage1_score: int,
+        fallback_reason: str,
+    ) -> tuple[bool, int, str, list[dict]]:
+        """Stage 2 (警告候補のみ実行):
+        - Stage 2a: 規約一覧を外した中立な誤検知精査 (Verify)
+        - Stage 2b (違反確定時のみ): Prompt-Cached 特則優先・複合条文抽出 (Classify)
+        """
+        is_confirmed, verified_score, verify_reason = self._verify_candidate_v2(
+            text=text,
+            translation_ja=translation_ja,
+            model_id=model_id,
+            stage1_score=stage1_score,
+            fallback_reason=fallback_reason,
+        )
+        if not is_confirmed:
+            return False, verified_score, verify_reason, []
+
+        system_blocks = self._build_v2_system_blocks("judge_v2_stage2_system.txt")
+        user_prompt = self._build_v2_user_prompt(
+            text, extra_articles=extra_articles, translation_ja=translation_ja
+        )
+        try:
+            r2 = self._converse_bedrock_v2_with_fallback(
+                model_id, system_blocks, user_prompt, max_tokens=768
+            )
+            cleaned = self._clean_violating_articles(
+                r2.get("violating_articles"), articles, fallback_rationale=verify_reason
+            )
+            return True, verified_score, verify_reason, cleaned
+        except Exception as e:
+            logger.warning("Bedrock v2 Stage 2b article selection failed: %s", e)
+            cleaned = self._clean_violating_articles([], articles, fallback_rationale=verify_reason)
+            return True, verified_score, verify_reason, cleaned
+
+    def _normalize_multilingual_text(self, text: str, model_id: str) -> tuple[str, Optional[str], Optional[str]]:
+        """非日本語投稿を英語(判定正規化用)＋日本語(UI表示用)へ翻訳する (課題 2)."""
+        if _is_pure_japanese_fast(text):
+            return "ja", None, None
+
+        sys_prompt = _load_prompt("translate_normalize.txt")
+        safe_post = _sanitize_untrusted_post(text)
+        user_prompt = f"<untrusted_slack_post>\n{safe_post}\n</untrusted_slack_post>"
+        try:
+            r = self._converse_bedrock_v2_with_fallback(
+                model_id,
+                [{"text": sys_prompt}],
+                user_prompt,
+                max_tokens=512,
+            )
+            lang = str(r.get("detected_language") or "unknown").strip().lower() or "unknown"
+            trans_en = str(r.get("translation_en") or "").strip() or None
+            trans_ja = str(r.get("translation_ja") or "").strip() or None
+            if lang == "ja":
+                return "ja", None, None
+            if lang == "en":
+                return "en", None, trans_ja
+            return lang, trans_en, trans_ja
+        except Exception as e:
+            logger.warning("Multilingual normalization failed, continuing with raw text: %s", e)
+            return "unknown", None, None
+
+    def _judge_by_bedrock_v2(
+        self,
+        text: str,
+        extra_articles: Optional[list] = None,
+        articles: Optional[list] = None,
+        model_id: Optional[str] = None,
+        skip_stage2: bool = False,
+        pre_normalized: Optional[tuple[str, Optional[str], Optional[str]]] = None,
+    ) -> dict:
+        """改善版 (多言語正規化 + 分離 2 段階 + Prompt Caching):
+        - Step 0 (非日本語のみ): 忠実翻訳により英語(判定用)＋日本語(管理者UI用)へ正規化 (課題 2)
+        - Stage 1 (全投稿): Prompt-Cached 判定で警告度(0-100)を算出 (課題 1・3)
+        - Stage 2 (警告時のみ): 特則優先・複合条文＋根拠を専用プロンプトで抽出 (課題 4)
+        """
+        target_articles = articles if articles is not None else list(self.articles)
+        target_model = model_id or self.judge_model or DEFAULT_CASCADE_STRONG_MODEL
+
+        try:
+            if pre_normalized is not None:
+                detected_language, translation_en, translation_ja = pre_normalized
+            else:
+                detected_language, translation_en, translation_ja = self._normalize_multilingual_text(
+                    text, model_id=target_model
+                )
+
+            # ja / en は原文そのまま、その他言語 (sw, ar, zh, fr, mixed 等) は正規化英語訳で統一判定
+            judge_text = (
+                translation_en
+                if (detected_language not in ("ja", "en") and translation_en)
+                else text
+            )
+
+            stage1_system = self._build_v2_system_blocks("judge_v2_stage1_system.txt")
+            stage1_user = self._build_v2_user_prompt(judge_text, extra_articles=extra_articles)
+
+            r1 = self._converse_bedrock_v2_with_fallback(
+                target_model, stage1_system, stage1_user, max_tokens=256
+            )
+            if "warning_score" not in r1:
+                raise ValueError(f"Missing warning_score in v2 stage1 response: {list(r1.keys())}")
+            score = _clamp_score(r1.get("warning_score"))
+            is_warn = score >= self.warn_threshold
+            stage1_reason = str(r1.get("reason") or "").strip()
+
+            if is_warn and not skip_stage2:
+                is_warn, score, verify_reason, cleaned_articles = self._select_articles_v2(
+                    text=judge_text,
+                    translation_ja=translation_ja or None,
+                    extra_articles=extra_articles,
+                    articles=target_articles,
+                    model_id=target_model,
+                    stage1_score=score,
+                    fallback_reason=stage1_reason,
+                )
+                if is_warn:
+                    primary_article_id = cleaned_articles[0]["article_id"] if cleaned_articles else None
+                    candidate_ids = [a["article_id"] for a in cleaned_articles][:TOP_K]
+                    article_summaries = []
+                    for item in cleaned_articles:
+                        part = f"[{item['article_id']} {item['article_title']}]"
+                        if item["rationale"]:
+                            part += f" {item['rationale']}"
+                        if item["evidence"]:
+                            part += f" (根拠: 「{item['evidence']}」)"
+                        article_summaries.append(part)
+                    reason = " / ".join(article_summaries) if article_summaries else verify_reason
+                else:
+                    primary_article_id = None
+                    candidate_ids = []
+                    reason = verify_reason or stage1_reason
+            else:
+                cleaned_articles = []
+                primary_article_id = None
+                candidate_ids = []
+                reason = stage1_reason
+
+            return {
+                "is_violation": is_warn,
+                "confidence": round(score / 100.0, 4),
+                "warning_score": score,
+                "article_id": primary_article_id,
+                "reason": reason,
+                "candidates": candidate_ids,
+                "detected_language": detected_language,
+                "translation_ja": translation_ja or None,
+                "violating_articles": cleaned_articles,
+                "is_error": False,
+            }
+        except Exception as e:
+            return {
+                "is_violation": False,
+                "confidence": 0.0,
+                "warning_score": None,
+                "article_id": None,
+                "category": None,
+                "reason": f"LLM判定エラー: {e}",
+                "detected_language": None,
+                "translation_ja": None,
+                "violating_articles": [],
+                "is_error": True,
+            }
+
+    def _judge_by_bedrock_cascade(
+        self,
+        text: str,
+        extra_articles: Optional[list] = None,
+        articles: Optional[list] = None,
+    ) -> dict:
+        """2段階モデルカスケード (Nova Micro -> Nova Lite) + Prompt Caching."""
+        target_articles = articles if articles is not None else list(self.articles)
+        strong_model = self.judge_model or DEFAULT_CASCADE_STRONG_MODEL
+        fast_model = self.fast_model
+
+        if fast_model == strong_model or _should_skip_fast_model(text):
+            res = self._judge_by_bedrock_v2(
+                text, extra_articles=extra_articles, articles=target_articles, model_id=strong_model
+            )
+            res["method_override"] = "Bedrock-cascade(direct-lite)"
+            return res
+
+        # 翻訳正規化は 1 回だけ行い、エスカレーション時に使い回す
+        normalized = self._normalize_multilingual_text(text, model_id=strong_model)
+        norm_lang = normalized[0]
+
+        if norm_lang not in ("ja", "en"):
+            res = self._judge_by_bedrock_v2(
+                text,
+                extra_articles=extra_articles,
+                articles=target_articles,
+                model_id=strong_model,
+                pre_normalized=normalized,
+            )
+            res["method_override"] = "Bedrock-cascade(direct-lite)"
+            return res
+
+        fast_res = self._judge_by_bedrock_v2(
+            text,
+            extra_articles=extra_articles,
+            articles=target_articles,
+            model_id=fast_model,
+            skip_stage2=True,
+            pre_normalized=normalized,
+        )
+        fast_score = fast_res.get("warning_score")
+
+        if (
+            not fast_res.get("is_error")
+            and fast_score is not None
+            and fast_score < self.cascade_escalate_score
+        ):
+            fast_res["method_override"] = "Bedrock-cascade(micro)"
+            return fast_res
+
+        strong_res = self._judge_by_bedrock_v2(
+            text,
+            extra_articles=extra_articles,
+            articles=target_articles,
+            model_id=strong_model,
+            pre_normalized=normalized,
+        )
+        strong_res["method_override"] = "Bedrock-cascade(escalated-lite)"
+        return strong_res
 
     def _bedrock_temperature(self) -> float:
         raw = os.environ.get("BEDROCK_TEMPERATURE", "0.0")

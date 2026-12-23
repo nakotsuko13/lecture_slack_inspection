@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal
 
 Severity = Literal["low", "medium", "high"]
@@ -15,6 +15,11 @@ class ModerationResult:
     confidence: float = 0.0
     article_id: str | None = None
     method: str | None = None
+    warning_score: int | None = None
+    detected_language: str | None = None
+    translation_ja: str | None = None
+    violating_articles: list[dict] = field(default_factory=list)
+    is_error: bool = False
 
 
 @dataclass(frozen=True)
@@ -61,6 +66,22 @@ def normalize_result(raw: dict) -> ModerationResult:
     if method is not None:
         method = str(method).strip() or None
 
+    raw_score = raw.get("warning_score")
+    warning_score: int | None = None
+    if isinstance(raw_score, (int, float)) and not isinstance(raw_score, bool):
+        warning_score = max(0, min(100, int(round(raw_score))))
+
+    raw_lang = raw.get("detected_language")
+    detected_language = str(raw_lang).strip().lower() if isinstance(raw_lang, str) and raw_lang.strip() else None
+
+    raw_trans = raw.get("translation_ja")
+    translation_ja = str(raw_trans).strip()[:1000] if isinstance(raw_trans, str) and raw_trans.strip() else None
+
+    raw_va = raw.get("violating_articles")
+    violating_articles = [item for item in raw_va if isinstance(item, dict)] if isinstance(raw_va, list) else []
+
+    is_error = raw.get("is_error") is True
+
     return ModerationResult(
         is_violation=is_violation,
         severity=severity,  # type: ignore[arg-type]
@@ -70,6 +91,11 @@ def normalize_result(raw: dict) -> ModerationResult:
         confidence=raw.get("confidence", 0.0),
         article_id=raw.get("article_id"),
         method=method,
+        warning_score=warning_score,
+        detected_language=detected_language,
+        translation_ja=translation_ja,
+        violating_articles=violating_articles,
+        is_error=is_error,
     )
 
 

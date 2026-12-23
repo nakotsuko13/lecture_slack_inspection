@@ -3,12 +3,13 @@ from __future__ import annotations
 from typing import Any, Callable
 
 from common.notion_client import NotionClient
-from common.observability import log_error, log_info
+from common.observability import emit_metric, log_error, log_info
 
 from ..components.slack_identity import resolve_slack_identity
 from ..components.slack_notifier import (
     send_edit_closed_reply,
     send_edit_still_violation_reply,
+    send_inspection_error_alert,
     send_new_violation_alert,
 )
 from .models import InspectEvent, ModerationResult, severity_rank
@@ -158,6 +159,55 @@ def _create_violation_record_and_alert(
     return {"statusCode": 200, "body": "ok"}
 
 
+def _handle_detection_error_if_enabled(
+    *,
+    context: Any,
+    cfg: Any,
+    inspect_event: InspectEvent,
+    slack_client: Any,
+    result: ModerationResult,
+) -> dict | None:
+    """LLM 判定失敗時に見逃しを防ぐフェイルセーフ通知 (O-4)."""
+    if getattr(result, "is_error", False) is not True:
+        return None
+    if getattr(cfg, "fail_safe_alert_on_error", False) is not True:
+        return None
+
+    log_error(context, action="detection_error", error=RuntimeError(result.rationale or "unknown"))
+    emit_metric(context, "DetectionError", 1)
+    try:
+        identity = resolve_slack_identity(
+            context=context,
+            slack_client=slack_client,
+            raw_user_id=inspect_event.user_id,
+            raw_channel_id=inspect_event.channel_id,
+            raw_team_id=inspect_event.team_id,
+        )
+        post_link = None
+        try:
+            permalink_resp = slack_client.chat_getPermalink(
+                channel=inspect_event.channel_id,
+                message_ts=inspect_event.message_ts,
+            )
+            post_link = permalink_resp.get("permalink")
+        except Exception:
+            pass
+        send_inspection_error_alert(
+            slack_client=slack_client,
+            cfg=cfg,
+            identity=identity,
+            raw_user_id=inspect_event.user_id,
+            raw_channel_id=inspect_event.channel_id,
+            message_ts=inspect_event.message_ts,
+            post_text=inspect_event.text,
+            post_link=post_link,
+            error_detail=result.rationale or "LLM判定エラー",
+        )
+    except Exception as e:
+        log_error(context, action="send_inspection_error_alert", error=e)
+    return {"statusCode": 200, "body": "detection_error_notified"}
+
+
 def handle_new_message(
     *,
     context: Any,
@@ -168,6 +218,16 @@ def handle_new_message(
     moderate_text: Callable[[str], ModerationResult],
 ) -> dict:
     result = moderate_text(inspect_event.text)
+
+    err_resp = _handle_detection_error_if_enabled(
+        context=context,
+        cfg=cfg,
+        inspect_event=inspect_event,
+        slack_client=slack_client,
+        result=result,
+    )
+    if err_resp is not None:
+        return err_resp
 
     if not result.is_violation or severity_rank(result.severity) < severity_rank(cfg.min_severity_to_alert):
         log_info(context, action="judge", result="not_violation")
@@ -197,6 +257,17 @@ def handle_edited_message(
     moderate_text: Callable[[str], ModerationResult],
 ) -> dict:
     result = moderate_text(inspect_event.text)
+
+    err_resp = _handle_detection_error_if_enabled(
+        context=context,
+        cfg=cfg,
+        inspect_event=inspect_event,
+        slack_client=slack_client,
+        result=result,
+    )
+    if err_resp is not None:
+        return err_resp
+
     existing_page = notion.find_violation_by_message_ts(inspect_event.message_ts)
 
     decision = decide_edit_transition(

@@ -4,7 +4,10 @@ from aws_cdk import (
     CfnOutput,
     Duration,
     aws_apigateway as apigw,
+    aws_cloudwatch as cloudwatch,
     aws_lambda as _lambda,
+    aws_lambda_event_sources as lambda_event_sources,
+    aws_sqs as sqs,
     aws_ssm as ssm,
     aws_logs as logs,
     aws_iam as iam,
@@ -136,17 +139,45 @@ class InfraStack(Stack):
             self,
             "OpenAIModel",
             type="String",
-            default="gpt-4o-mini",
-            description="OpenAI model name for content moderation.",
+            default="us.amazon.nova-lite-v1:0",
+            description="LLM model ID for content moderation (Amazon Bedrock Nova or OpenAI).",
+        )
+
+        bedrock_region = CfnParameter(
+            self,
+            "BedrockRegion",
+            type="String",
+            default="us-east-1",
+            description="AWS region for Amazon Bedrock runtime API calls.",
         )
 
         detection_mode = CfnParameter(
             self,
             "DetectionMode",
             type="String",
-            default="auto",
-            allowed_values=["auto", "llm_score", "decisions", "luna"],
-            description="Violation detection mode (auto, llm_score, decisions, luna; auto resolves to llm_score if OPENAI_MODEL is gpt-4o-mini, otherwise decisions).",
+            default="bedrock_v2",
+            allowed_values=["auto", "llm_score", "decisions", "luna", "bedrock", "bedrock_v2", "bedrock_cascade"],
+            description="Violation detection mode (bedrock_v2 recommended for Amazon Bedrock).",
+        )
+
+        warn_threshold = CfnParameter(
+            self,
+            "WarnThreshold",
+            type="Number",
+            default=50,
+            min_value=0,
+            max_value=100,
+            description="Warning score percentage threshold (0-100) to trigger violation alerts.",
+        )
+
+        worker_max_concurrency = CfnParameter(
+            self,
+            "WorkerMaxConcurrency",
+            type="Number",
+            default=5,
+            min_value=2,
+            max_value=100,
+            description="Maximum concurrent executions for async SQS inspection worker (rate-limit protection).",
         )
 
         min_severity_to_alert = CfnParameter(
@@ -181,7 +212,65 @@ class InfraStack(Stack):
             return f"arn:aws:ssm:{self.region}:{self.account}:parameter{param_name}"
 
         # -----------------------------
-        # 3. Lambda A: Slack投稿監視 (app_inspect)
+        # 2.5 非同期検査キュー (SQS + DLQ) — 課題 5: Slack 3秒制約 & レート制限保護
+        # -----------------------------
+        inspect_dlq = sqs.Queue(
+            self,
+            "InspectDeadLetterQueue",
+            queue_name="slack-inspect-dlq",
+            retention_period=Duration.days(14),
+            encryption=sqs.QueueEncryption.SQS_MANAGED,
+        )
+
+        inspect_queue = sqs.Queue(
+            self,
+            "InspectQueue",
+            queue_name="slack-inspect-queue",
+            visibility_timeout=Duration.seconds(90),
+            retention_period=Duration.days(4),
+            encryption=sqs.QueueEncryption.SQS_MANAGED,
+            dead_letter_queue=sqs.DeadLetterQueue(
+                max_receive_count=3,
+                queue=inspect_dlq,
+            ),
+        )
+
+        # DLQ に未処理メッセージが入った場合に即検知する CloudWatch Alarm (ISS-15 / 課題 5)
+        cloudwatch.Alarm(
+            self,
+            "InspectDlqAlarm",
+            metric=inspect_dlq.metric_approximate_number_of_messages_visible(
+                period=Duration.minutes(1),
+                statistic="Maximum",
+            ),
+            threshold=1,
+            evaluation_periods=1,
+            alarm_description="Alerts when Slack inspection messages move to DLQ after repeated failures.",
+        )
+
+        inspect_common_env = {
+            "SLACK_INSTALLATION_PARAM_PREFIX": slack_installation_param_prefix.value_as_string,
+            "SLACK_SIGNING_SECRET_PARAM_NAME": slack_signing_secret_param_name.value_as_string,
+            "OPENAI_API_KEY_PARAM_NAME": openai_api_key_param_name.value_as_string,
+            "NOTION_API_KEY_PARAM_NAME": notion_api_key_param_name.value_as_string,
+            "NOTION_DB_ID": notion_db_id.value_as_string,
+            "NOTION_TEMPLATE_DB_ID": notion_template_db_id.value_as_string,
+            "NOTION_ARTICLES_DB_ID": notion_articles_db_id.value_as_string,
+            "NOTION_HEALTH_DB_ID": notion_health_db_id.value_as_string,
+            "NOTION_WS_LIST_DB_ID": notion_ws_list_db_id.value_as_string,
+            "OPENAI_MODEL": openai_model.value_as_string,
+            "BEDROCK_MODEL_ID": openai_model.value_as_string,
+            "BEDROCK_REGION": bedrock_region.value_as_string,
+            "DETECTION_MODE": detection_mode.value_as_string,
+            "WARN_THRESHOLD": warn_threshold.value_as_string,
+            "FAIL_SAFE_ALERT_ON_ERROR": "true",
+            "LOCAL_RULES_CACHE_TTL_SECONDS": "300",
+            "MIN_SEVERITY_TO_ALERT": min_severity_to_alert.value_as_string,
+            "USE_MOCK_OPENAI": "false",
+        }
+
+        # -----------------------------
+        # 3. Lambda A: Slack投稿受付 (app_inspect ingress -> SQS 即時ACK)
         # -----------------------------
         lambda_a = _lambda.DockerImageFunction(
             self,
@@ -194,25 +283,45 @@ class InfraStack(Stack):
             memory_size=512,
             log_retention=logs.RetentionDays.ONE_WEEK,
             environment={
-                "SLACK_INSTALLATION_PARAM_PREFIX": slack_installation_param_prefix.value_as_string,
-                "SLACK_SIGNING_SECRET_PARAM_NAME": slack_signing_secret_param_name.value_as_string,
-                "OPENAI_API_KEY_PARAM_NAME": openai_api_key_param_name.value_as_string,
-                "NOTION_API_KEY_PARAM_NAME": notion_api_key_param_name.value_as_string,
-                "NOTION_DB_ID": notion_db_id.value_as_string,
-                "NOTION_TEMPLATE_DB_ID": notion_template_db_id.value_as_string,
-                "NOTION_ARTICLES_DB_ID": notion_articles_db_id.value_as_string,
-                "NOTION_HEALTH_DB_ID": notion_health_db_id.value_as_string,
-                "NOTION_WS_LIST_DB_ID": notion_ws_list_db_id.value_as_string,
-                "OPENAI_MODEL": openai_model.value_as_string,
-                "DETECTION_MODE": detection_mode.value_as_string,
-                "MIN_SEVERITY_TO_ALERT": min_severity_to_alert.value_as_string,
-                "USE_MOCK_OPENAI": "false",
+                **inspect_common_env,
+                "INSPECT_QUEUE_URL": inspect_queue.queue_url,
             },
         )
 
         lambda_a.node.default_child.add_property_override(
             "ImageConfig",
             {"Command": ["app_inspect.handler.lambda_handler"]},
+        )
+        inspect_queue.grant_send_messages(lambda_a)
+
+        # -----------------------------
+        # 3.5 Lambda A Worker: 非同期違反判定ワーカー (同時実行数制限 + Partial Batch Failure)
+        # -----------------------------
+        lambda_a_worker = _lambda.DockerImageFunction(
+            self,
+            "LambdaA_AppInspectWorker",
+            code=_lambda.DockerImageCode.from_image_asset(
+                directory="../lambda/",
+                exclude=["app_alert", "app_oauth", "app_remind", "app_batch", "app_admin"],
+            ),
+            timeout=Duration.seconds(60),
+            memory_size=512,
+            log_retention=logs.RetentionDays.ONE_WEEK,
+            environment=inspect_common_env,
+        )
+
+        lambda_a_worker.node.default_child.add_property_override(
+            "ImageConfig",
+            {"Command": ["app_inspect.handler.sqs_worker_handler"]},
+        )
+
+        lambda_a_worker.add_event_source(
+            lambda_event_sources.SqsEventSource(
+                inspect_queue,
+                batch_size=5,
+                max_concurrency=worker_max_concurrency.value_as_number,
+                report_batch_item_failures=True,
+            )
         )
 
         # -----------------------------
@@ -329,7 +438,11 @@ class InfraStack(Stack):
                 "NOTION_API_KEY_PARAM_NAME": notion_api_key_param_name.value_as_string,
                 "NOTION_DB_ID": notion_db_id.value_as_string,
                 "NOTION_ARTICLES_DB_ID": notion_articles_db_id.value_as_string,
+                "OPENAI_MODEL": openai_model.value_as_string,
+                "BEDROCK_MODEL_ID": openai_model.value_as_string,
+                "BEDROCK_REGION": bedrock_region.value_as_string,
                 "DETECTION_MODE": detection_mode.value_as_string,
+                "WARN_THRESHOLD": warn_threshold.value_as_string,
                 "USE_MOCK_OPENAI": "false",
                 "BATCH_MAX_MESSAGES_PER_INVOKE": "2000",
                 "BATCH_SLEEP_MS": "100",
@@ -383,9 +496,27 @@ class InfraStack(Stack):
         )
 
         lambda_a.add_to_role_policy(runtime_policy)
+        lambda_a_worker.add_to_role_policy(runtime_policy)
         lambda_b.add_to_role_policy(runtime_policy)
         lambda_d.add_to_role_policy(runtime_policy)
         lambda_e.add_to_role_policy(runtime_policy)
+
+        # Amazon Bedrock (Nova Micro / Lite) 推論権限 (最小権限スコープ)
+        bedrock_policy = iam.PolicyStatement(
+            actions=[
+                "bedrock:InvokeModel",
+                "bedrock:InvokeModelWithResponseStream",
+            ],
+            resources=[
+                "arn:aws:bedrock:*::foundation-model/amazon.nova-*",
+                f"arn:aws:bedrock:*:{self.account}:inference-profile/us.amazon.nova-*",
+                f"arn:aws:bedrock:*:{self.account}:inference-profile/apac.amazon.nova-*",
+                f"arn:aws:bedrock:*:{self.account}:inference-profile/eu.amazon.nova-*",
+            ],
+        )
+        lambda_a.add_to_role_policy(bedrock_policy)
+        lambda_a_worker.add_to_role_policy(bedrock_policy)
+        lambda_e.add_to_role_policy(bedrock_policy)
 
         oauth_policy = iam.PolicyStatement(
             actions=["ssm:GetParameter", "ssm:PutParameter"],
@@ -560,6 +691,20 @@ class InfraStack(Stack):
             "OAuthAllowlistAdminCallerRoleArn",
             value=admin_caller_role.role_arn,
             description="IAM role to assume (sts:AssumeRole) before calling /admin/oauth-allowlist with SigV4",
+        )
+
+        CfnOutput(
+            self,
+            "InspectQueueUrl",
+            value=inspect_queue.queue_url,
+            description="SQS Queue URL for asynchronous Slack post inspection.",
+        )
+
+        CfnOutput(
+            self,
+            "InspectDeadLetterQueueUrl",
+            value=inspect_dlq.queue_url,
+            description="Dead Letter Queue URL for failed inspection events.",
         )
 
         # SecretAccessKeyはCfnOutputに出さない(スタック情報に平文で残ってしまうため)。

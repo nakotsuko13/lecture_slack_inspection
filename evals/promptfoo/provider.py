@@ -28,6 +28,9 @@ def call_api(prompt: str, options: dict, context: dict) -> dict:
         model=model,
         prompts_from_head=bool(cfg.get("prompts_from_head", False)),
         region=region,
+        warn_threshold=cfg.get("warn_threshold"),
+        fast_model=cfg.get("fast_model"),
+        cascade_escalate_score=cfg.get("cascade_escalate_score"),
     )
     tokens_in = sum(c.get("in", 0) for c in result["calls"])
     tokens_out = sum(c.get("out", 0) for c in result["calls"])

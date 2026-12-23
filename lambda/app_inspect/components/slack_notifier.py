@@ -6,7 +6,7 @@ from common.observability import log_error
 from common.template_manager import get_template_options
 
 from .slack_builder import encode_alert_button_value
-from .slack_ui import build_violation_alert_blocks
+from .slack_ui import build_inspection_error_alert_blocks, build_violation_alert_blocks
 from ..services.models import ModerationResult, SlackIdentity
 
 
@@ -78,7 +78,29 @@ def send_new_violation_alert(
     else:
         raw_method = getattr(result, "method", None)
         detection_method = raw_method if isinstance(raw_method, str) and raw_method else "LLM"
-        confidence_for_ui = result.confidence if detection_method == "LLM" else None
+        if detection_method == "LLM" or detection_method.startswith(("Bedrock", "Decisions")):
+            confidence_for_ui = result.confidence
+        else:
+            confidence_for_ui = None
+
+    raw_warning_score = getattr(result, "warning_score", None)
+    warning_score = (
+        int(raw_warning_score)
+        if isinstance(raw_warning_score, (int, float)) and not isinstance(raw_warning_score, bool)
+        else None
+    )
+    raw_threshold = getattr(cfg, "warn_threshold", None)
+    warn_threshold = (
+        int(raw_threshold)
+        if isinstance(raw_threshold, int) and not isinstance(raw_threshold, bool)
+        else None
+    )
+    raw_lang = getattr(result, "detected_language", None)
+    detected_language = raw_lang if isinstance(raw_lang, str) and raw_lang.strip() else None
+    raw_trans = getattr(result, "translation_ja", None)
+    translation_ja = raw_trans if isinstance(raw_trans, str) and raw_trans.strip() else None
+    raw_vas = getattr(result, "violating_articles", None)
+    violating_articles = raw_vas if isinstance(raw_vas, list) else None
 
     template_options = _load_warning_template_options(context, cfg)
 
@@ -96,11 +118,44 @@ def send_new_violation_alert(
         categories=result.categories,
         button_value=button_value,
         warning_template_options=template_options,
+        warning_score=warning_score,
+        warn_threshold=warn_threshold,
+        detected_language=detected_language,
+        translation_ja=translation_ja,
+        violating_articles=violating_articles,
     )
 
     return slack_client.chat_postMessage(
         channel=cfg.alert_private_channel_id,
         text="〖違反検知アラート〗",
+        blocks=blocks,
+    )
+
+
+def send_inspection_error_alert(
+    *,
+    slack_client: Any,
+    cfg: Any,
+    identity: SlackIdentity,
+    raw_user_id: str,
+    raw_channel_id: str,
+    message_ts: str,
+    post_text: str,
+    post_link: str | None,
+    error_detail: str,
+) -> dict:
+    blocks = build_inspection_error_alert_blocks(
+        author_user_id=(raw_user_id or None),
+        author_display=(identity.profile_name or None),
+        origin_channel_id=raw_channel_id,
+        post_link=post_link,
+        post_ts=message_ts,
+        post_text=post_text,
+        error_detail=error_detail,
+    )
+    return slack_client.chat_postMessage(
+        channel=cfg.alert_private_channel_id,
+        text="⚠️ 違反判定エラー（要目視確認）",
         blocks=blocks,
     )
 

@@ -1,0 +1,40 @@
+# Amazon Bedrock v2 (Nova Lite + Prompt Caching + 翻訳正規化 + 警告度 + 複合条文)
+description: slack inspection - Bedrock v2 Nova Lite (PJT04 dataset)
+
+providers:
+  - id: file://provider.py
+    label: bedrock-v2-lite
+    config:
+      mode: bedrock_v2
+      model: us.amazon.nova-lite-v1:0
+      region: us-east-1
+      warn_threshold: 50
+      workers: 4
+
+prompts:
+  - "{{text}}"
+
+defaultTest:
+  assert:
+    - type: javascript
+      metric: Detection
+      value: |
+        if (output.error) {
+          return { pass: false, score: 0, reason: `判定の失敗: ${output.error}` };
+        }
+        const ok = output.is_violation === context.vars.expected_is_violation;
+        return { pass: ok, score: ok ? 1 : 0,
+                 reason: `expected=${context.vars.expected_is_violation} got=${output.is_violation} score=${output.warning_score} (${output.method})` };
+    - type: javascript
+      metric: Article
+      weight: 0
+      value: |
+        if (output.error || !context.vars.expected_is_violation || !output.is_violation) {
+          return { pass: true, score: 1, reason: '対象外' };
+        }
+        const ok = output.article_id === context.vars.expected_article;
+        return { pass: true, score: ok ? 1 : 0,
+                 reason: `expected=${context.vars.expected_article} got=${output.article_id}` };
+
+tests:
+  - file://datasets/testcases.yaml

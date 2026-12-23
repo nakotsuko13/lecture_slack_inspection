@@ -69,6 +69,11 @@ def build_violation_alert_blocks(
     warning_template_options: list[tuple[str, str]] | None = None,
     initial_warning_template_value: str | None = None,
     max_post_len: int = 200,
+    warning_score: int | None = None,
+    warn_threshold: int | None = None,
+    detected_language: str | None = None,
+    translation_ja: str | None = None,
+    violating_articles: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     # ---- 表示用整形 ----
     author_part = "（不明）"
@@ -90,7 +95,14 @@ def build_violation_alert_blocks(
     method_part = _escape_mrkdwn(detection_method.strip() or "（不明）")
 
     conf_part = None
-    if confidence is not None:
+    if isinstance(warning_score, (int, float)) and not isinstance(warning_score, bool):
+        score_int = max(0, min(100, int(round(warning_score))))
+        level_label = "高" if score_int >= 75 else ("中" if score_int >= 50 else "低")
+        if isinstance(warn_threshold, int):
+            conf_part = f"{score_int}%（{level_label} / しきい値: {warn_threshold}%）"
+        else:
+            conf_part = f"{score_int}%（{level_label}）"
+    elif confidence is not None:
         try:
             conf_part = f"{float(confidence) * 100:.0f}%"
         except Exception:
@@ -98,6 +110,17 @@ def build_violation_alert_blocks(
 
     article_part = _escape_mrkdwn(guideline_article.strip()) if guideline_article else "（不明）"
     category_part = _escape_mrkdwn(_join_list(categories))
+
+    lang_tag = (
+        f" / 言語: {_escape_mrkdwn(detected_language.strip())}"
+        if isinstance(detected_language, str) and detected_language.strip()
+        else ""
+    )
+    safe_translation = (
+        _escape_mrkdwn(_truncate_one_line(translation_ja, max_post_len))
+        if isinstance(translation_ja, str) and translation_ja.strip()
+        else None
+    )
 
     # テンプレ options
     opts = warning_template_options or DEFAULT_WARNING_TEMPLATE_OPTIONS
@@ -133,17 +156,41 @@ def build_violation_alert_blocks(
 
     blocks.append({"type": "divider"})
 
+    post_section_text = f"*投稿内容（原文・先頭{max_post_len}文字{lang_tag}）*\n> {safe_post}"
+    if safe_translation:
+        post_section_text += f"\n\n*日本語訳*\n> {safe_translation}"
+
     blocks.append(
         {
             "type": "section",
-            "text": {"type": "mrkdwn", "text": f"*投稿内容（先頭{max_post_len}文字）*\n> {safe_post}"},
+            "text": {"type": "mrkdwn", "text": post_section_text},
         }
     )
 
     reason_lines = [f"• *検出方法*: {method_part}"]
     if conf_part is not None:
-        reason_lines.append(f"• *信頼度*: {conf_part}")
+        score_title = "警告度" if isinstance(warning_score, (int, float)) else "信頼度"
+        reason_lines.append(f"• *{score_title}*: {conf_part}")
     reason_lines.append(f"• *判定理由*: {safe_rationale}")
+
+    if isinstance(violating_articles, list) and violating_articles:
+        art_lines = []
+        for idx, item in enumerate(violating_articles[:5], 1):
+            if not isinstance(item, dict):
+                continue
+            aid = _escape_mrkdwn(str(item.get("article_id") or ""))
+            title = _escape_mrkdwn(str(item.get("article_title") or ""))
+            rat = _escape_mrkdwn(_truncate_one_line(str(item.get("rationale") or ""), 150))
+            ev = _escape_mrkdwn(_truncate_one_line(str(item.get("evidence") or ""), 100))
+            tag = "主" if idx == 1 else f"副{idx - 1}"
+            line = f"  {idx}. [{tag}] `{aid}` {title}"
+            if rat:
+                line += f" — {rat}"
+            if ev:
+                line += f"（根拠: 「{ev}」）"
+            art_lines.append(line)
+        if art_lines:
+            reason_lines.append("• *該当条文と根拠*:\n" + "\n".join(art_lines))
 
     blocks.append(
         {"type": "section", "text": {"type": "mrkdwn", "text": "*検出理由*\n" + "\n".join(reason_lines)}}
@@ -197,3 +244,48 @@ def build_violation_alert_blocks(
     )
 
     return blocks
+
+
+def build_inspection_error_alert_blocks(
+    *,
+    author_user_id: str | None,
+    author_display: str | None,
+    origin_channel_id: str,
+    post_link: str | None,
+    post_ts: str | None,
+    post_text: str,
+    error_detail: str,
+    max_post_len: int = 200,
+) -> list[dict[str, Any]]:
+    """LLM 判定失敗時に見逃しを防ぐための管理者向け要目視確認アラート (O-4)."""
+    author_part = f"<@{author_user_id}>" if author_user_id else (_escape_mrkdwn(author_display or "（不明）"))
+    channel_part = f"<#{origin_channel_id}>" if origin_channel_id else "（不明）"
+    link_part = f"<{post_link}|元投稿を開く>" if post_link else "（リンク取得失敗）"
+    posted_at_part = _format_slack_datetime(post_ts)
+    safe_post = _escape_mrkdwn(_truncate_one_line(post_text, max_post_len))
+    safe_err = _escape_mrkdwn(_truncate_one_line(error_detail, 300))
+
+    return [
+        {
+            "type": "section",
+            "text": {"type": "mrkdwn", "text": "⚠️ *自動判定エラー（要目視確認）*"},
+            "fields": [
+                {"type": "mrkdwn", "text": f"*投稿者*\n{author_part}"},
+                {"type": "mrkdwn", "text": f"*投稿チャンネル*\n{channel_part}"},
+                {"type": "mrkdwn", "text": f"*投稿先(URL)*\n{link_part}"},
+                {"type": "mrkdwn", "text": f"*投稿日*\n{posted_at_part}"},
+            ],
+        },
+        {"type": "divider"},
+        {
+            "type": "section",
+            "text": {
+                "type": "mrkdwn",
+                "text": (
+                    f"*投稿内容（先頭{max_post_len}文字）*\n> {safe_post}\n\n"
+                    f"*エラー詳細*: {safe_err}\n"
+                    "自動判定を完了できなかったため、見逃し防止として通知しています。内容を目視確認してください。"
+                ),
+            },
+        },
+    ]

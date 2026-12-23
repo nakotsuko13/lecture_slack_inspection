@@ -41,6 +41,8 @@ MODELS = {
     "luna": "gpt-6-luna",
     "llm_score": "gpt-4o-mini",
     "bedrock": "us.amazon.nova-lite-v1:0",
+    "bedrock_v2": "us.amazon.nova-lite-v1:0",
+    "bedrock_cascade": "us.amazon.nova-lite-v1:0",
 }
 ERROR_PREFIX = "LLM判定エラー"
 TRANSIENT_STATUS = {429, 500, 502, 503, 504}
@@ -121,8 +123,16 @@ class RecordingBedrockClient:
                 u = resp.get("usage") or {}
                 in_tok = int(u.get("inputTokens", 0) or 0)
                 out_tok = int(u.get("outputTokens", 0) or 0)
-                cache_read = int(u.get("cacheReadInputTokenCount", 0) or 0)
-                cache_write = int(u.get("cacheWriteInputTokenCount", 0) or 0)
+                cache_read = int(
+                    u.get("cacheReadInputTokens")
+                    or u.get("cacheReadInputTokenCount")
+                    or 0
+                )
+                cache_write = int(
+                    u.get("cacheWriteInputTokens")
+                    or u.get("cacheWriteInputTokenCount")
+                    or 0
+                )
                 _calls().append({
                     "api": "bedrock",
                     "model": model_id,
@@ -296,10 +306,12 @@ def cost_of(calls: list[dict]) -> float:
 
 
 def detect(text: str, mode: str = "decisions", model: str | None = None, retries: int = 2,
-           prompts_from_head: bool = False, region: str | None = None) -> dict:
+           prompts_from_head: bool = False, region: str | None = None,
+           warn_threshold: int | None = None, fast_model: str | None = None,
+           cascade_escalate_score: int | None = None) -> dict:
     """本番の ViolationDetector で 1 投稿を判定し、評価用の結果を返す（判定の失敗は error に入る）"""
     model = model or MODELS[mode]
-    use_bedrock = mode == "bedrock" or vd._is_bedrock_model(model)
+    use_bedrock = mode.startswith("bedrock") or vd._is_bedrock_model(model)
     openai_client = None if use_bedrock else get_client(prompts_from_head)
     bedrock_client = get_bedrock_client(region=region, prompts_from_head=prompts_from_head) if use_bedrock else None
     last_err = ""
@@ -312,6 +324,9 @@ def detect(text: str, mode: str = "decisions", model: str | None = None, retries
             detection_mode=mode,
             bedrock_client=bedrock_client,
             bedrock_region=region,
+            warn_threshold=warn_threshold,
+            fast_model=fast_model,
+            cascade_escalate_score=cascade_escalate_score,
         )
         t0 = time.time()
         try:
@@ -321,17 +336,25 @@ def detect(text: str, mode: str = "decisions", model: str | None = None, retries
             continue
         sec = round(time.time() - t0, 3)
         calls = list(_tl.calls)
-        if res.reason.startswith(ERROR_PREFIX):
+        if res.is_error or res.reason.startswith(ERROR_PREFIX):
             last_err = res.reason[:300]
             continue
         dec = next((c for c in calls if c.get("api") == "decisions" and c.get("status") == 200), {})
         article_top3 = dec.get("article_top3")
         if article_top3 is None and res.candidates:
             article_top3 = [[cid, 0.0] for cid in res.candidates[:3]]
+        p_warn = dec.get("p_warn")
+        if p_warn is None and res.warning_score is not None:
+            p_warn = round(res.warning_score / 100.0, 4)
         return {"error": None, "is_violation": bool(res.is_violation), "article_id": res.article_id,
-                "confidence": res.confidence, "method": res.method, "latency_sec": sec,
-                "attempts": attempt + 1, "p_warn": dec.get("p_warn"), "article_top3": article_top3,
+                "confidence": res.confidence, "warning_score": res.warning_score,
+                "detected_language": res.detected_language, "translation_ja": res.translation_ja,
+                "violating_articles": res.violating_articles, "reason": res.reason,
+                "method": res.method, "latency_sec": sec,
+                "attempts": attempt + 1, "p_warn": p_warn, "article_top3": article_top3,
                 "calls": calls, "cost_usd": round(cost_of(calls), 7)}
-    return {"error": last_err, "is_violation": None, "article_id": None, "confidence": None, "method": None,
+    return {"error": last_err, "is_violation": None, "article_id": None, "confidence": None,
+            "warning_score": None, "detected_language": None, "translation_ja": None,
+            "violating_articles": None, "method": None,
             "latency_sec": None, "attempts": retries + 1, "p_warn": None, "article_top3": None,
             "calls": calls, "cost_usd": round(cost_of(calls), 7)}

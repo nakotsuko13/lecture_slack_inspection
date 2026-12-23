@@ -12,6 +12,7 @@ from common.observability import build_context, log_info, log_error, emit_metric
 from common.notion_client import NotionClient
 from app_inspect.services.moderation import run_moderation
 from app_inspect.services.models import severity_rank, ModerationResult
+from app_inspect.services.violation_detector import _is_bedrock_model
 from .services.config import load_config
 from .services.scanner import iter_channel_messages
 
@@ -35,7 +36,11 @@ def lambda_handler(event: dict, context: Any) -> dict:
 
         cfg = load_config(team_id)
         slack = WebClient(token=cfg.slack_bot_token)
-        openai_client = None if cfg.use_mock_openai else OpenAI(api_key=cfg.openai_api_key)
+        raw_mode = getattr(cfg, "detection_mode", "")
+        det_mode = raw_mode.strip().lower() if isinstance(raw_mode, str) else ""
+        model_name = cfg.openai_model if isinstance(cfg.openai_model, str) else ""
+        use_bedrock = det_mode.startswith("bedrock") or _is_bedrock_model(model_name)
+        openai_client = None if (cfg.use_mock_openai or use_bedrock) else OpenAI(api_key=cfg.openai_api_key)
         notion = NotionClient(cfg.notion_api_key, cfg.notion_db_id, cfg.notion_articles_db_id) if not dry_run else None
 
         scanned = 0
@@ -55,6 +60,8 @@ def lambda_handler(event: dict, context: Any) -> dict:
                 continue
 
             result = _moderate(cfg, openai_client, text)
+            if cfg.sleep_ms > 0:
+                time.sleep(cfg.sleep_ms / 1000.0)
             if not result.is_violation:
                 continue
 
@@ -77,9 +84,6 @@ def lambda_handler(event: dict, context: Any) -> dict:
                 continue
 
             _record_violation(notion, slack, cfg, team_id, channel_id, msg, result)
-
-            if cfg.sleep_ms > 0:
-                time.sleep(cfg.sleep_ms / 1000.0)
 
         emit_metric(ctx, "BatchScanned", scanned)
         emit_metric(ctx, "BatchViolations", violations)

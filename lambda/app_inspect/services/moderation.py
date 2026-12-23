@@ -36,15 +36,47 @@ def run_moderation(
         detector = ViolationDetector(**detector_kwargs)
         result = detector.detect(message_text, extra_articles=extra_articles)
 
+        violating_articles = getattr(result, "violating_articles", None)
+        if not isinstance(violating_articles, list):
+            violating_articles = []
+
+        categories: list[str] = []
+        if result.category:
+            categories.append(result.category)
+        for item in violating_articles:
+            if isinstance(item, dict):
+                cat = item.get("category")
+                if isinstance(cat, str) and cat and cat not in categories:
+                    categories.append(cat)
+
+        warning_score = getattr(result, "warning_score", None)
+        if not isinstance(warning_score, (int, float)) or isinstance(warning_score, bool):
+            warning_score = None
+
+        detected_language = getattr(result, "detected_language", None)
+        if not isinstance(detected_language, str):
+            detected_language = None
+
+        translation_ja = getattr(result, "translation_ja", None)
+        if not isinstance(translation_ja, str):
+            translation_ja = None
+
+        is_error = getattr(result, "is_error", False) is True
+
         return normalize_result({
             "is_violation": result.is_violation,
             "severity": _confidence_to_severity(result.confidence),
-            "categories": [result.category] if result.category else [],
+            "categories": categories,
             "rationale": result.reason,
             "recommended_reply": "",
             "confidence": result.confidence,
             "article_id": result.article_id,
             "method": result.method,
+            "warning_score": warning_score,
+            "detected_language": detected_language,
+            "translation_ja": translation_ja,
+            "violating_articles": violating_articles,
+            "is_error": is_error,
         })
     except Exception as e:
         print(f"Detection error: {e}")
@@ -52,4 +84,5 @@ def run_moderation(
             "is_violation": False,
             "rationale": f"Error: {e}",
             "method": None,
+            "is_error": True,
         })
