@@ -10,7 +10,11 @@ from common.notion_client import NotionClient
 from common.secret_manager import get_secret
 from common.health import write_health
 from .services.config import load_config
-from .services.reminder import process_reminders, process_deletion_check
+from .services.reminder import (
+    process_deletion_check,
+    process_reminders,
+    process_rewarn_followup,
+)
 
 SERVICE = "app_remind"
 
@@ -55,9 +59,16 @@ def lambda_handler(event: dict, context: Any) -> dict:
             slack_clients=workspace_clients,
         )
 
+        rewarn_stats = process_rewarn_followup(
+            notion=notion,
+            hours_threshold=cfg.hours_threshold,
+            slack_clients=workspace_clients,
+        )
+
         elapsed_ms = total_timer.ms()
         log_info(ctx, action="completed", stats=stats,
                  deletion_stats=deletion_stats,
+                 rewarn_stats=rewarn_stats,
                  elapsed_ms=round(elapsed_ms, 1))
         emit_metric(ctx, "TotalLatencyMs", elapsed_ms, unit="Milliseconds")
 

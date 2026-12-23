@@ -117,6 +117,14 @@ def _build_moderation_executor(
             )
 
         emit_metric(context, "InferenceLatencyMs", inference_timer.ms(), unit="Milliseconds")
+        if getattr(result, "is_error", False) is True:
+            # O-4 / ISS-01: 判定エラーを黙殺せず必ず構造化エラーログ＋メトリクスに記録する
+            log_error(
+                context,
+                action="detection_error",
+                error=RuntimeError(result.rationale or "detection_error"),
+            )
+            emit_metric(context, "DetectionError", 1)
         return result
 
     return _moderate
@@ -150,13 +158,24 @@ def _process_slack_event_body(body_json: dict, context: Any) -> dict:
     cfg = load_config(team_id)
     slack_client = WebClient(token=cfg.slack_bot_token)
 
-    # 運営者 (松尾研スタッフ) の投稿は監視対象外
+    # 運営者 (松尾研スタッフ) の投稿は監視対象外 (O-4 / ISS-09: users.info 失敗時は見逃し防止のため監視続行)
     user_id = body_json.get("event", {}).get("user")
     if user_id:
-        user_info = slack_client.users_info(user=user_id)
-        user_name = user_info.get("user", {}).get("real_name", "")
-        if "松尾研" in user_name:
+        staff_user_ids = {
+            uid.strip()
+            for uid in os.getenv("STAFF_USER_IDS", "").split(",")
+            if uid.strip()
+        }
+        if user_id in staff_user_ids:
             return {"statusCode": 200, "body": "ignored_admin"}
+        try:
+            user_info = slack_client.users_info(user=user_id)
+            user_name = user_info.get("user", {}).get("real_name", "")
+            if "松尾研" in user_name:
+                return {"statusCode": 200, "body": "ignored_admin"}
+        except Exception as e:
+            log_error(context, action="staff_check_failed", error=e, user_id=user_id)
+            emit_metric(context, "StaffCheckError", 1)
 
     notion = NotionClient(
         cfg.notion_api_key,
@@ -218,12 +237,23 @@ def lambda_handler(event: dict, context: Any) -> dict:
         raw_headers = event.get("headers") or {}
         lower_headers = {k.lower(): v for k, v in raw_headers.items()}
         if lower_headers.get("x-slack-retry-num"):
+            retry_reason = str(lower_headers.get("x-slack-retry-reason") or "").strip().lower()
+            # O-4 / ISS-32: http_timeout (初回実行中の可能性高) または理由未指定時のみスキップ。
+            # connection_failed / http_error 等の未達エラー再送は破棄せず検査を続行する。
+            if not retry_reason or retry_reason == "http_timeout":
+                log_info(
+                    context,
+                    action="retry_skip",
+                    retry_num=lower_headers["x-slack-retry-num"],
+                    retry_reason=retry_reason or "unspecified",
+                )
+                return {"statusCode": 200, "body": "ok"}
             log_info(
                 context,
-                action="retry_skip",
+                action="retry_accepted",
                 retry_num=lower_headers["x-slack-retry-num"],
+                retry_reason=retry_reason,
             )
-            return {"statusCode": 200, "body": "ok"}
 
         body = _decode_body(event)
         headers = event.get("headers") or {}

@@ -2,7 +2,7 @@
 ISS-09: スタッフの除外を real_name の「松尾研」で行う。users.info が失敗すると投稿ごと判定されない
 docs/requirements/issues.md の該当の節: ## 詳細 > ### ISS-09 スタッフの除外
 
-今の動きを固定する特性テスト。不具合を直したら期待値を書き換えること。
+O-4 修正済み: users_info 失敗時はフェイルセーフ側（監視を続行）へ倒し、一般投稿の見逃しを防ぐ。
 """
 
 import copy
@@ -38,10 +38,11 @@ def test_staff_exclusion_by_real_name_ignores_admin(
 def test_users_info_exception_causes_error_handled_and_skips_moderation(
     load_contract_fixture, mock_external_services, mock_config, mocker
 ):
-    """users_info が例外を投げた場合、error_handled（200）で終了し run_moderation が呼ばれないことを確認。"""
+    """O-4 修正後: users_info が例外を投げた場合でも、フェイルセーフとして run_moderation が継続実行されることを確認。"""
     mock_external_services["signature"].is_valid_request.return_value = True
     mock_external_services["slack"].users_info.side_effect = Exception("Slack API rate limited")
-    mock_run_moderation = mocker.patch("app_inspect.handler.run_moderation")
+    safe_result = mocker.MagicMock(is_violation=False, severity="low", is_error=False)
+    mock_run_moderation = mocker.patch("app_inspect.handler.run_moderation", return_value=safe_result)
 
     event = copy.deepcopy(load_contract_fixture("event_api_message.json"))
     body = json.loads(event["body"])
@@ -53,5 +54,5 @@ def test_users_info_exception_causes_error_handled_and_skips_moderation(
     resp = lambda_handler(event, {})
 
     assert resp["statusCode"] == 200
-    assert resp["body"] == "error_handled"
-    mock_run_moderation.assert_not_called()
+    assert resp["body"] == "ok"
+    mock_run_moderation.assert_called_once()

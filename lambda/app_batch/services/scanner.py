@@ -4,6 +4,9 @@ from slack_sdk import WebClient
 from slack_sdk.errors import SlackApiError
 
 
+INSPECTABLE_SUBTYPES = frozenset({"file_share", "thread_broadcast", "me_message"})
+
+
 def iter_channel_messages(
     client: WebClient,
     channel_id: str,
@@ -14,7 +17,7 @@ def iter_channel_messages(
 ) -> Iterator[dict]:
     """conversations.history をページネーションしながら順次 yield する。
 
-    通常メッセージのみを返す (bot/subtype 付きはスキップ)。
+    通常メッセージおよびユーザー投稿 subtype (file_share / thread_broadcast / me_message) を返す。
     429 時は exponential backoff でリトライ。
     """
     cursor: Optional[str] = None
@@ -33,7 +36,8 @@ def iter_channel_messages(
         resp = _call_with_backoff(lambda: client.conversations_history(**kwargs))
 
         for msg in resp.get("messages", []):
-            if msg.get("bot_id") or msg.get("subtype"):
+            subtype = msg.get("subtype")
+            if msg.get("bot_id") or (subtype and subtype not in INSPECTABLE_SUBTYPES):
                 continue
             if not msg.get("text"):
                 continue

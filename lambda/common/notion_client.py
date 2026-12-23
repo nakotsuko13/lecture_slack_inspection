@@ -54,53 +54,67 @@ class NotionClient:
             return None
 
     def query_workspace_local_rules(self, workspace_page_id: str) -> list[dict]:
-        """条文マスタ DB から該当 WS のローカルルール条文を取得。
+        """条文マスタ DB から該当 WS のローカルルール条文を取得（O-4 / ISS-28: ページネーション対応）。
         条件: workspace 列に該当 WS を含む AND 有効=True。
         Returns: [{id, article, content, category, regulation}, ...]
         """
-        if not self.articles_db_id or not workspace_page_id: # fallbackではなく、無視になっている。->うまく処理が行かなくとも無視をする形式になっている。
+        if not self.articles_db_id or not workspace_page_id:
             return []
         url = f"{_NOTION_API_BASE}/databases/{self.articles_db_id}/query"
-        body = {
-            "filter": {
-                "and": [
-                    {"property": "有効", "checkbox": {"equals": True}},
-                    {"property": "workspace", "relation": {"contains": workspace_page_id}},
-                ]
-            }
+        base_filter = {
+            "and": [
+                {"property": "有効", "checkbox": {"equals": True}},
+                {"property": "workspace", "relation": {"contains": workspace_page_id}},
+            ]
         }
+        rules: list[dict] = []
+        cursor: Optional[str] = None
+        seen_cursors: set[str] = set()
         try:
-            resp = requests.post(url, headers=self.headers, json=body, timeout=10)
-            if not resp.ok:
-                logger.error("query_workspace_local_rules failed: %s %s",
-                             resp.status_code, resp.text[:200])
-                return []
-            pages = resp.json().get("results", [])
-            rules: list[dict] = []
-            for page in pages:
-                props = page.get("properties", {})
-                title_parts = props.get("条文ID", {}).get("title", [])
-                article_id = title_parts[0]["plain_text"] if title_parts else ""
-                article_parts = props.get("条項番号", {}).get("rich_text", [])
-                article = "".join(p.get("plain_text", "") for p in article_parts) or article_id
-                content_parts = props.get("内容", {}).get("rich_text", [])
-                content = "".join(p.get("plain_text", "") for p in content_parts)
-                category_obj = props.get("カテゴリ", {}).get("select")
-                category = category_obj["name"] if category_obj else ""
-                regulation_obj = props.get("規約", {}).get("select")
-                regulation = regulation_obj["name"] if regulation_obj else ""
-                if article_id and content:
-                    rules.append({
-                        "id": article_id,
-                        "article": article,
-                        "content": content,
-                        "category": category,
-                        "regulation": regulation,
-                    })
+            for _ in range(50):
+                body: dict[str, Any] = {"filter": base_filter}
+                if cursor:
+                    body["start_cursor"] = cursor
+                resp = requests.post(url, headers=self.headers, json=body, timeout=10)
+                if not resp.ok:
+                    logger.error(
+                        "query_workspace_local_rules failed: %s %s",
+                        resp.status_code, resp.text[:200],
+                    )
+                    return rules
+                data = resp.json()
+                pages = data.get("results", [])
+                for page in pages:
+                    props = page.get("properties", {})
+                    title_parts = props.get("条文ID", {}).get("title", [])
+                    article_id = title_parts[0]["plain_text"] if title_parts else ""
+                    article_parts = props.get("条項番号", {}).get("rich_text", [])
+                    article = "".join(p.get("plain_text", "") for p in article_parts) or article_id
+                    content_parts = props.get("内容", {}).get("rich_text", [])
+                    content = "".join(p.get("plain_text", "") for p in content_parts)
+                    category_obj = props.get("カテゴリ", {}).get("select")
+                    category = category_obj["name"] if category_obj else ""
+                    regulation_obj = props.get("規約", {}).get("select")
+                    regulation = regulation_obj["name"] if regulation_obj else ""
+                    if article_id and content:
+                        rules.append({
+                            "id": article_id,
+                            "article": article,
+                            "content": content,
+                            "category": category,
+                            "regulation": regulation,
+                        })
+                if not data.get("has_more"):
+                    break
+                next_cursor = data.get("next_cursor")
+                if not next_cursor or next_cursor in seen_cursors:
+                    break
+                seen_cursors.add(next_cursor)
+                cursor = next_cursor
             return rules
         except Exception as e:
             logger.error("query_workspace_local_rules exception: %s", e)
-            return []
+            return rules
 
     def _query(self, filter_obj: dict = None) -> list:
         """Notion DBクエリ（ページネーション対応）"""
@@ -313,13 +327,26 @@ class NotionClient:
         })
 
     def query_active_violations(self) -> list[dict[str, Any]]:
-        """削除チェック対象: 警告済み・期限超過・再警告済みのレコードを取得"""
+        """削除チェック対象: 警告済み・期限超過・再警告済み・要エスカレーションのレコードを取得"""
         return self._query({
             "or": [
                 {"property": "対応ステータス", "select": {"equals": "警告済み"}},
                 {"property": "対応ステータス", "select": {"equals": "期限超過"}},
                 {"property": "対応ステータス", "select": {"equals": "再警告済み"}},
+                {"property": "対応ステータス", "select": {"equals": "要エスカレーション"}},
             ]
+        })
+
+    def query_rewarned_records(self) -> list[dict[str, Any]]:
+        """O-4: 再警告済みレコードを取得（再警告後に未改善のまま放置されていないか監視するため）"""
+        return self._query({
+            "property": "対応ステータス", "select": {"equals": "再警告済み"},
+        })
+
+    def mark_escalation_needed(self, page_id: str) -> bool:
+        """O-4: 再警告後も投稿が未削除・未改善のレコードを 要エスカレーション に更新"""
+        return self._update_page(page_id, {
+            "対応ステータス": {"select": {"name": "要エスカレーション"}},
         })
 
     def set_template_relation(self, page_id: str, template_page_id: str) -> bool:

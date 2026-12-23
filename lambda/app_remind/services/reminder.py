@@ -20,8 +20,14 @@ logger = logging.getLogger(__name__)
 TITLE_TRUNCATE_LEN = 50
 
 
-def check_message_exists(slack: WebClient, channel_id: str, message_ts: str) -> bool:
-    """元投稿がまだ存在するか確認（tombstone=削除済みも検出）"""
+def check_message_exists(slack: WebClient, channel_id: str, message_ts: str) -> Optional[bool]:
+    """元投稿がまだ存在するか確認（tombstone=削除済みも検出）。
+
+    Returns:
+        True: 投稿がまだ存在する
+        False: 投稿が確実に削除された（該当メッセージなし、または tombstone）
+        None: Slack API エラー（ratelimited / not_in_channel 等）で判定不能 (O-4 / ISS-04)
+    """
     try:
         resp = slack.conversations_history(
             channel=channel_id,
@@ -39,7 +45,7 @@ def check_message_exists(slack: WebClient, channel_id: str, message_ts: str) -> 
         return True
     except SlackApiError as e:
         logger.error("Message existence check failed (%s/%s): %s", channel_id, message_ts, e)
-        return False
+        return None
 
 
 def _send_thread_message(slack: WebClient, channel_id: str, message_ts: str, text: str, log_prefix: str) -> bool:
@@ -242,7 +248,12 @@ def process_reminders(
             stats["skipped_no_client"] += 1
             continue
 
-        if not check_message_exists(client, channel_id, message_ts):
+        exists = check_message_exists(client, channel_id, message_ts)
+        if exists is None:
+            logger.warning("[ERROR_SKIP] Existence check failed; keeping record open: %s", title)
+            stats["errors"] += 1
+            continue
+        if exists is False:
             logger.info("[DELETED] Message already deleted: %s", title)
             stats["already_deleted"] += 1
             if not dry_run:
@@ -330,7 +341,12 @@ def process_deletion_check(
             stats["skipped_no_client"] += 1
             continue
 
-        if check_message_exists(client, channel_id, message_ts):
+        exists = check_message_exists(client, channel_id, message_ts)
+        if exists is None:
+            logger.warning("[ERROR_SKIP] Deletion check failed; keeping record open: %s", title)
+            stats["errors"] += 1
+            continue
+        if exists is True:
             stats["alive"] += 1
             continue
 
@@ -339,6 +355,108 @@ def process_deletion_check(
         if not dry_run:
             notion.mark_closed(page_id)
             _notify_deleted(client, fields)
+
+    return stats
+
+
+def _notify_rewarn_escalation(slack: WebClient, fields: dict, hours_threshold: int) -> bool:
+    """O-4: 再警告後も投稿が未削除・未改善のまま経過した場合のエスカレーション通知"""
+    admin_channel = fields.get("admin_channel_id")
+    admin_ts = fields.get("admin_message_ts")
+    if not admin_channel or not admin_ts:
+        return False
+    post_link = fields.get("post_link") or ""
+    link_part = f"\n対象投稿: {post_link}" if post_link else ""
+    text = (
+        f"🚨 *再警告後 {hours_threshold} 時間経過：投稿が依然として未削除・未改善です*\n"
+        f"管理者による個別エスカレーション対応（直接連絡・手動削除依頼・アカウント措置等）をご検討ください。{link_part}"
+    )
+    try:
+        slack.chat_postMessage(
+            channel=admin_channel,
+            thread_ts=admin_ts,
+            text=text,
+        )
+        logger.info("[REWARN_ESCALATION_NOTIFIED] Thread reply sent to %s/%s", admin_channel, admin_ts)
+        return True
+    except SlackApiError as e:
+        logger.error("Failed to send rewarn escalation notification: %s", e)
+        return False
+
+
+def process_rewarn_followup(
+    notion: NotionClient,
+    hours_threshold: int = 48,
+    dry_run: bool = False,
+    slack_clients: Optional[dict[str, WebClient]] = None,
+) -> dict[str, int]:
+    """O-4: 再警告済みレコードのフォローアップ監視。
+
+    再警告送信日時 (rewarn_sent_at) から hours_threshold 経過後も元投稿が依然存在する場合、
+    管理チャンネルのスレッドへ最終エスカレーション通知を送り、ステータスを 要エスカレーション に更新する。
+    """
+    if slack_clients is None:
+        slack_clients = {}
+
+    stats: dict[str, int] = {
+        "queried": 0,
+        "skipped_not_elapsed": 0,
+        "skipped_no_link": 0,
+        "skipped_no_client": 0,
+        "already_deleted": 0,
+        "escalated": 0,
+        "notified_escalation": 0,
+        "errors": 0,
+    }
+
+    pages = notion.query_rewarned_records()
+    stats["queried"] = len(pages)
+    logger.info("Found %d rewarned records for followup", len(pages))
+
+    for page in pages:
+        fields = notion.extract_reminder_fields(page)
+        page_id: str = fields["page_id"]
+        title: str = fields["title"][:TITLE_TRUNCATE_LEN]
+
+        parsed = notion.parse_slack_link(fields["post_link"])
+        if not parsed:
+            stats["skipped_no_link"] += 1
+            continue
+
+        channel_id, message_ts, workspace = parsed
+        client = _resolve_slack_client(workspace, slack_clients, team_id=fields.get("team_id"))
+        if client is None:
+            stats["skipped_no_client"] += 1
+            continue
+
+        exists = check_message_exists(client, channel_id, message_ts)
+        if exists is None:
+            logger.warning("[ERROR_SKIP] Rewarn existence check failed; keeping record open: %s", title)
+            stats["errors"] += 1
+            continue
+        if exists is False:
+            stats["already_deleted"] += 1
+            if not dry_run:
+                notion.mark_closed(page_id)
+                _notify_deleted(client, fields)
+            continue
+
+        rewarn_sent_at = fields.get("rewarn_sent_at")
+        if not rewarn_sent_at or not notion.is_past_threshold(rewarn_sent_at, hours_threshold):
+            stats["skipped_not_elapsed"] += 1
+            continue
+
+        if dry_run:
+            stats["escalated"] += 1
+            continue
+
+        if notion.mark_escalation_needed(page_id):
+            stats["escalated"] += 1
+            if _notify_rewarn_escalation(client, fields, hours_threshold):
+                stats["notified_escalation"] += 1
+        else:
+            logger.error("Failed to mark 要エスカレーション: %s", page_id)
+            stats["errors"] += 1
 
     return stats
 

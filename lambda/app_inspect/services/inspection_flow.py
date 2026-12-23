@@ -301,6 +301,68 @@ def handle_edited_message(
 
     assert existing_page is not None
 
+    if decision.action == "reopen_violation":
+        # O-4 / ISS-17: 終了済み(対応終了・対応不要)の投稿が編集により再び違反となった場合、
+        # 既存スレッドに埋もれさせず未対応へ再オープン＋ボタン付き新規アラートを送信する。
+        try:
+            page_id = existing_page.get("id")
+            if isinstance(page_id, str) and page_id:
+                notion.update_status(page_id, "未対応")
+            identity = resolve_slack_identity(
+                context=context,
+                slack_client=slack_client,
+                raw_user_id=inspect_event.user_id,
+                raw_channel_id=inspect_event.channel_id,
+                raw_team_id=inspect_event.team_id,
+            )
+            saved_post_link = _extract_url_prop(existing_page, "投稿リンク")
+            if not saved_post_link:
+                try:
+                    permalink_resp = slack_client.chat_getPermalink(
+                        channel=inspect_event.channel_id,
+                        message_ts=inspect_event.message_ts,
+                    )
+                    saved_post_link = permalink_resp.get("permalink")
+                except Exception:
+                    saved_post_link = None
+            article_display_name = _resolve_article_display_name(
+                notion=notion,
+                notion_page_id=page_id if isinstance(page_id, str) else None,
+                article_id=result.article_id,
+            )
+            alert_resp = send_new_violation_alert(
+                context=context,
+                slack_client=slack_client,
+                cfg=cfg,
+                trace_id=context.trace_id,
+                identity=identity,
+                raw_user_id=inspect_event.user_id,
+                raw_channel_id=inspect_event.channel_id,
+                message_ts=inspect_event.message_ts,
+                post_text=inspect_event.text,
+                post_link=saved_post_link,
+                notion_page_id=page_id if isinstance(page_id, str) else None,
+                article_display_name=article_display_name,
+                result=result,
+            )
+            if isinstance(page_id, str) and page_id and alert_resp.get("ok"):
+                notion.update_admin_notification(
+                    page_id,
+                    admin_channel_id=cfg.alert_private_channel_id,
+                    admin_message_ts=alert_resp["ts"],
+                )
+            log_info(
+                context,
+                action="edit_judge",
+                result="reopened_violation",
+                status=decision.current_status,
+                page_id=page_id,
+            )
+            return {"statusCode": 200, "body": "reopened"}
+        except Exception as e:
+            log_error(context, action="reopen_violation", error=e)
+            return {"statusCode": 200, "body": "error_handled"}
+
     admin_channel_id, admin_message_ts = _extract_admin_thread_info(notion, existing_page)
     saved_post_link = _extract_url_prop(existing_page, "投稿リンク")
 

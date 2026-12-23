@@ -2,7 +2,7 @@
 ISS-08: subtype 付きの投稿（ファイル付きの投稿など）を判定していない
 docs/requirements/issues.md の該当の節: ## 詳細 > ### ISS-08 subtype 付きの投稿を判定していない
 
-今の動きを固定する特性テスト。不具合を直したら期待値を書き換えること。
+O-4 修正済み: file_share / thread_broadcast / me_message はユーザー投稿として検査対象とする。
 """
 
 import pytest
@@ -11,7 +11,7 @@ from app_inspect.components.slack_event_parser import parse_slack_message_event
 
 @pytest.mark.parametrize("subtype", ["file_share", "thread_broadcast", "me_message"])
 def test_subtype_messages_ignored(subtype):
-    """subtype 付きのメッセージイベントは、本文に勧誘文があっても parse_slack_message_event で無視され None となることを確認。"""
+    """O-4 修正後: file_share / thread_broadcast / me_message は無視せず new_message としてパースされることを確認。"""
     body_json = {
         "type": "event_callback",
         "team_id": "T_TEST",
@@ -25,7 +25,9 @@ def test_subtype_messages_ignored(subtype):
         },
     }
     event = parse_slack_message_event(body_json)
-    assert event is None
+    assert event is not None
+    assert event.kind == "new_message"
+    assert event.text == "誰でも簡単に稼げる副業セミナーはこちら！今すぐ登録してください。"
 
 
 def test_contrast_message_without_subtype_parsed():

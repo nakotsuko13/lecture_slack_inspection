@@ -46,6 +46,7 @@ def lambda_handler(event: dict, context: Any) -> dict:
         scanned = 0
         violations = 0
         duplicates = 0
+        detection_errors = 0
         next_oldest: Optional[str] = None
 
         for msg in iter_channel_messages(slack, channel_id, oldest=oldest, latest=latest, sleep_ms=cfg.sleep_ms):
@@ -62,6 +63,15 @@ def lambda_handler(event: dict, context: Any) -> dict:
             result = _moderate(cfg, openai_client, text)
             if cfg.sleep_ms > 0:
                 time.sleep(cfg.sleep_ms / 1000.0)
+            if getattr(result, "is_error", False) is True:
+                detection_errors += 1
+                log_error(
+                    ctx,
+                    action="batch_detection_error",
+                    error=RuntimeError(result.rationale or "detection_error"),
+                    ts=msg.get("ts"),
+                )
+                continue
             if not result.is_violation:
                 continue
 
@@ -88,6 +98,7 @@ def lambda_handler(event: dict, context: Any) -> dict:
         emit_metric(ctx, "BatchScanned", scanned)
         emit_metric(ctx, "BatchViolations", violations)
         emit_metric(ctx, "BatchDuplicates", duplicates)
+        emit_metric(ctx, "BatchDetectionErrors", detection_errors)
         emit_metric(ctx, "BatchTotalMs", timer.ms(), unit="Milliseconds")
 
         result = {
@@ -95,6 +106,7 @@ def lambda_handler(event: dict, context: Any) -> dict:
             "scanned": scanned,
             "violations": violations,
             "duplicates": duplicates,
+            "detection_errors": detection_errors,
             "dry_run": dry_run,
             "next_oldest": next_oldest,
         }

@@ -6,9 +6,29 @@ from ..services.models import InspectEvent
 
 logger = logging.getLogger(__name__)
 
+# O-4 / ISS-08: ユーザー投稿として違反を含みうる subtype は見逃さず検査対象とする
+INSPECTABLE_NEW_MESSAGE_SUBTYPES = frozenset({"file_share", "thread_broadcast", "me_message"})
+
 
 def _clean_text(value: object) -> str:
     return str(value or "").strip()
+
+
+def _extract_file_attachment_fallback(ev: dict) -> str:
+    """file_share で本文が空でも添付ファイル名がある場合に検査用テキストを補完する。"""
+    files = ev.get("files")
+    if not isinstance(files, list):
+        return ""
+    names: list[str] = []
+    for f in files:
+        if not isinstance(f, dict):
+            continue
+        label = _clean_text(f.get("title") or f.get("name"))
+        if label:
+            names.append(label)
+    if not names:
+        return ""
+    return "[添付ファイル: " + ", ".join(names[:5]) + "]"
 
 
 def parse_slack_message_event(body_json: dict, default_team_id: str = "") -> InspectEvent | None:
@@ -34,7 +54,7 @@ def parse_slack_message_event(body_json: dict, default_team_id: str = "") -> Ins
 
     subtype = ev.get("subtype")
 
-    if not subtype:
+    if not subtype or subtype in INSPECTABLE_NEW_MESSAGE_SUBTYPES:
         if ev.get("bot_id"):
             logger.info(
                 "parse_slack_message_event skipped: reason=bot_id_present bot_id=%r",
@@ -43,6 +63,8 @@ def parse_slack_message_event(body_json: dict, default_team_id: str = "") -> Ins
             return None
 
         text = _clean_text(ev.get("text"))
+        if not text and subtype == "file_share":
+            text = _extract_file_attachment_fallback(ev)
         if not text:
             logger.info(
                 "parse_slack_message_event skipped: reason=empty_text keys=%r",

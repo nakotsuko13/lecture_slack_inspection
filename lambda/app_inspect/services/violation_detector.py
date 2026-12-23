@@ -440,6 +440,7 @@ class ViolationDetector:
                 "article_id": None,
                 "category": None,
                 "reason": f"LLM判定エラー: {e}",
+                "is_error": True,
             }
 
     def _choose_article(self, text: str, candidates: list[dict]) -> dict:
@@ -694,6 +695,7 @@ class ViolationDetector:
                 "article_id": None,
                 "category": None,
                 "reason": f"LLM判定エラー: {e}",
+                "is_error": True,
             }
 
     def _get_bedrock_client(self):
@@ -1242,4 +1244,5 @@ class ViolationDetector:
                 "article_id": None,
                 "category": None,
                 "reason": f"LLM判定エラー: {e}",
+                "is_error": True,
             }
