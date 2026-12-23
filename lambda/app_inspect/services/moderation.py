@@ -15,10 +15,11 @@ def _confidence_to_severity(confidence: float) -> str:
 
 
 def run_moderation(
-    client: OpenAI,
+    client: Optional[OpenAI],
     model: str,
     message_text: str,
     extra_articles: Optional[list] = None,
+    bedrock_client=None,
 ) -> ModerationResult:
     """違反検出: 全条文 (articles.json + extra_articles) を LLM に渡して判定。
 
@@ -26,10 +27,13 @@ def run_moderation(
     紐付いた条文) を想定。
     """
     try:
-        detector = ViolationDetector(
-            openai_client=client,
-            judge_model=model,
-        )
+        detector_kwargs = {
+            "openai_client": client,
+            "judge_model": model,
+        }
+        if bedrock_client is not None:
+            detector_kwargs["bedrock_client"] = bedrock_client
+        detector = ViolationDetector(**detector_kwargs)
         result = detector.detect(message_text, extra_articles=extra_articles)
 
         return normalize_result({

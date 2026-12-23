@@ -12,6 +12,8 @@ import re
 from dataclasses import dataclass
 from typing import Optional
 
+import boto3
+from botocore.config import Config
 import requests
 
 logger = logging.getLogger(__name__)
@@ -99,6 +101,47 @@ def _render_template(template: str, **vars: str) -> str:
     return out
 
 
+def _is_bedrock_model(model_name: str) -> bool:
+    norm = (model_name or "").strip().lower()
+    if not norm:
+        return False
+    return (
+        "amazon." in norm
+        or "nova" in norm
+        or "anthropic." in norm
+        or norm.startswith(("us.", "apac.", "eu.", "global."))
+    )
+
+
+def _extract_json_object(raw_text: str) -> dict:
+    """LLM の応答テキストから最初の JSON オブジェクトを抽出してパースする。"""
+    s = (raw_text or "").strip()
+    if not s:
+        raise ValueError("Empty LLM response")
+
+    # Markdown コードフェンスを除去 (```json ... ``` など)
+    fence_match = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", s, flags=re.DOTALL)
+    if fence_match:
+        s = fence_match.group(1).strip()
+
+    try:
+        parsed = json.loads(s)
+        if isinstance(parsed, dict):
+            return parsed
+    except json.JSONDecodeError:
+        pass
+
+    start = s.find("{")
+    if start == -1:
+        raise ValueError(f"No JSON object found in response: {s[:200]}")
+
+    decoder = json.JSONDecoder()
+    parsed, _ = decoder.raw_decode(s, start)
+    if not isinstance(parsed, dict):
+        raise ValueError(f"Expected JSON object, got {type(parsed).__name__}")
+    return parsed
+
+
 @dataclass
 class DetectionResult:
     is_violation: bool
@@ -107,24 +150,29 @@ class DetectionResult:
     article_id: Optional[str]
     category: Optional[str]
     reason: str
+    candidates: Optional[list[str]] = None
 
 
 class ViolationDetector:
     def __init__(
         self,
-        openai_client,
-        judge_model: str,
+        openai_client=None,
+        judge_model: str = "",
         articles_path: Optional[str] = None,
         detection_mode: Optional[str] = None,
+        bedrock_client=None,
+        bedrock_region: Optional[str] = None,
     ):
         self.client = openai_client
+        self.bedrock_client = bedrock_client
+        self.bedrock_region = bedrock_region
         self.judge_model = judge_model
 
         mode_raw = detection_mode if detection_mode is not None else os.environ.get("DETECTION_MODE")
         mode = mode_raw.strip().lower() if mode_raw else ""
         if not mode:
             mode = "auto"
-        elif mode not in ("auto", "llm_score", "decisions", "luna"):
+        elif mode not in ("auto", "llm_score", "decisions", "luna", "bedrock"):
             logger.warning("Unknown detection mode '%s', falling back to 'auto'", mode_raw)
             mode = "auto"
 
@@ -132,6 +180,8 @@ class ViolationDetector:
             judge_model_norm = (self.judge_model or "").strip().lower()
             if judge_model_norm.startswith("gpt-4o-mini"):
                 resolved_mode = "llm_score"
+            elif _is_bedrock_model(judge_model_norm):
+                resolved_mode = "bedrock"
             else:
                 resolved_mode = "decisions"
             logger.info(
@@ -181,6 +231,9 @@ class ViolationDetector:
         elif self.detection_mode == "luna":
             result = self._judge_by_chat_pipeline(text, articles)
             method = "Luna"
+        elif self.detection_mode == "bedrock":
+            result = self._judge_by_bedrock_baseline(text, articles)
+            method = "Bedrock"
         else:
             result = self._judge_by_llm(text, articles)
             method = "LLM"
@@ -205,6 +258,7 @@ class ViolationDetector:
             article_id=aid,
             category=category,
             reason=reason,
+            candidates=result.get("candidates"),
         )
 
     def _normalize_article_id(self, article_id: Optional[str]) -> Optional[str]:
@@ -505,6 +559,159 @@ class ViolationDetector:
             else:
                 article_id = None
                 final_reason = f"[luna] {step1_reason}"
+
+            return {
+                "is_violation": is_warn,
+                "confidence": 0.8 if is_warn else 0.2,
+                "article_id": article_id,
+                "reason": final_reason,
+                "candidates": candidate_ids,
+            }
+        except Exception as e:
+            return {
+                "is_violation": False,
+                "confidence": 0.0,
+                "article_id": None,
+                "category": None,
+                "reason": f"LLM判定エラー: {e}",
+            }
+
+    def _get_bedrock_client(self):
+        if self.bedrock_client is None:
+            region = (
+                self.bedrock_region
+                or os.environ.get("BEDROCK_REGION")
+                or os.environ.get("AWS_DEFAULT_REGION")
+                or os.environ.get("AWS_REGION")
+                or "us-east-1"
+            )
+            self.bedrock_client = boto3.client(
+                "bedrock-runtime",
+                region_name=region,
+                config=Config(
+                    connect_timeout=5,
+                    read_timeout=30,
+                    retries={"mode": "standard", "max_attempts": 3},
+                ),
+            )
+        return self.bedrock_client
+
+    def _bedrock_temperature(self) -> float:
+        raw = os.environ.get("BEDROCK_TEMPERATURE", "0.0")
+        try:
+            return float(raw)
+        except (TypeError, ValueError):
+            return 0.0
+
+    def _converse_bedrock_json(self, prompt: str, max_tokens: int = 1024) -> dict:
+        client = self._get_bedrock_client()
+        resp = client.converse(
+            modelId=self.judge_model,
+            messages=[{"role": "user", "content": [{"text": prompt}]}],
+            inferenceConfig={
+                "maxTokens": max_tokens,
+                "temperature": self._bedrock_temperature(),
+            },
+        )
+        content_blocks = ((resp.get("output") or {}).get("message") or {}).get("content") or []
+        raw_text = "\n".join(
+            block.get("text", "") for block in content_blocks if isinstance(block, dict) and "text" in block
+        ).strip()
+        return _extract_json_object(raw_text)
+
+    def _choose_article_bedrock(self, text: str, candidates: list[dict]) -> dict:
+        if not candidates:
+            raise ValueError("candidates cannot be empty")
+        candidates_text = "\n".join(
+            [
+                f"- {c.get('id', '')} {c.get('article') or ''} [{c.get('category') or ''}]: {c.get('content') or ''}"
+                for c in candidates
+            ]
+        )
+        guide = _load_prompt("article_guide.txt")
+        template = _load_prompt("judge_article.txt")
+        prompt_template = _render_template(
+            template, article_guide=guide, candidates_text=candidates_text
+        )
+        prompt = _render_template(prompt_template, text=text)
+
+        r = self._converse_bedrock_json(prompt, max_tokens=512)
+        candidate_ids = [c["id"] for c in candidates if "id" in c]
+        raw_aid = self._normalize_article_id(r.get("article_id"))
+        if raw_aid not in candidate_ids:
+            raw_aid = candidate_ids[0] if candidate_ids else None
+        return {
+            "article_id": raw_aid,
+            "reason": str(r.get("reason", "") or ""),
+        }
+
+    def _pick_article_bedrock(
+        self,
+        text: str,
+        candidate_ids: list[str],
+        articles: list,
+        fallback_reason: str,
+    ) -> tuple[Optional[str], str]:
+        article_by_id = {a["id"]: a for a in articles}
+        candidate_dicts = [article_by_id[cid] for cid in candidate_ids if cid in article_by_id]
+        try:
+            chosen = self._choose_article_bedrock(text, candidate_dicts)
+            return chosen.get("article_id"), chosen.get("reason", "")
+        except Exception as e:
+            logger.warning("Bedrock article choice failed: %s", e)
+            fallback_id = candidate_dicts[0]["id"] if candidate_dicts else None
+            return fallback_id, fallback_reason
+
+    def _judge_by_bedrock_baseline(self, text: str, articles: list) -> dict:
+        """Amazon Bedrock 版ベースライン (経路 B と同じ 2 段階チャット方式)."""
+        articles_text = _articles_text(articles)
+
+        template = _load_prompt("judge_decision.txt")
+        part1 = _render_template(template, articles_text=articles_text).replace(
+            _DECISION_TEXT_PLACEHOLDER, text
+        )
+        part2 = _load_prompt("article_guide.txt")
+        part3 = _load_prompt("judge_decision_chat_output.txt")
+        prompt = part1 + part2 + part3
+
+        try:
+            r = self._converse_bedrock_json(prompt, max_tokens=1024)
+
+            decision_raw = str(r.get("decision", "")).strip().lower()
+            if decision_raw not in ("warn", "safe"):
+                raise ValueError(f"Invalid decision value from Bedrock: {r.get('decision')!r}")
+            is_warn = decision_raw == "warn"
+            step1_reason = str(r.get("reason", "") or "")
+
+            valid_ids = {a["id"] for a in articles}
+            raw_candidates = r.get("candidates", [])
+            if not isinstance(raw_candidates, list):
+                raw_candidates = []
+
+            candidate_ids = []
+            for raw_cid in raw_candidates:
+                cid = self._normalize_article_id(raw_cid)
+                if cid in valid_ids and cid not in candidate_ids:
+                    candidate_ids.append(cid)
+                    if len(candidate_ids) == TOP_K:
+                        break
+
+            if not candidate_ids:
+                if "11-xvi" in valid_ids:
+                    candidate_ids = ["11-xvi"]
+                elif articles:
+                    candidate_ids = [articles[0]["id"]]
+                else:
+                    candidate_ids = []
+
+            if is_warn:
+                article_id, step2_reason = self._pick_article_bedrock(
+                    text, candidate_ids, articles, step1_reason
+                )
+                final_reason = f"[bedrock] {step2_reason}"
+            else:
+                article_id = None
+                final_reason = f"[bedrock] {step1_reason}"
 
             return {
                 "is_violation": is_warn,

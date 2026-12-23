@@ -17,6 +17,7 @@ provider.py（promptfoo のプロバイダー）から使う。本番のコー�
 from __future__ import annotations
 
 import os
+import random
 import subprocess
 import sys
 import threading
@@ -27,22 +28,44 @@ REPO = Path(__file__).resolve().parents[2]
 if str(REPO / "lambda") not in sys.path:
     sys.path.insert(0, str(REPO / "lambda"))
 
+import boto3  # noqa: E402
+from botocore.config import Config  # noqa: E402
+from botocore.exceptions import ClientError  # noqa: E402
 import requests  # noqa: E402
 from openai import OpenAI  # noqa: E402
 
 import app_inspect.services.violation_detector as vd  # noqa: E402
 
-MODELS = {"decisions": "gpt-6-luna", "luna": "gpt-6-luna", "llm_score": "gpt-4o-mini"}
+MODELS = {
+    "decisions": "gpt-6-luna",
+    "luna": "gpt-6-luna",
+    "llm_score": "gpt-4o-mini",
+    "bedrock": "us.amazon.nova-lite-v1:0",
+}
 ERROR_PREFIX = "LLM判定エラー"
 TRANSIENT_STATUS = {429, 500, 502, 503, 504}
+BEDROCK_TRANSIENT_CODES = {
+    "ThrottlingException",
+    "TooManyRequestsException",
+    "ServiceUnavailableException",
+    "ModelTimeoutException",
+    "InternalServerException",
+}
 RETRY_WAIT_SEC = 3.0
 MAX_TRANSIENT_RETRIES = 3
+BEDROCK_MAX_RETRIES = 5
 
-# USD / 100 万トークン（docs/research/20261013_detection_model_migration.md の 6.2）
+# USD / 100 万トークン
+# OpenAI: docs/research/20261013_detection_model_migration.md の 6.2
+# Amazon Bedrock (US East N. Virginia Standard On-Demand): https://aws.amazon.com/bedrock/pricing/
 PRICES = {
     ("decisions", "gpt-6-luna"): {"in": 0.10, "cached": 0.10, "out": 0.0},
     ("chat", "gpt-6-luna"): {"in": 0.10, "cached": 0.01, "out": 0.50},
     ("chat", "gpt-4o-mini"): {"in": 0.15, "cached": 0.075, "out": 0.60},
+    ("bedrock", "us.amazon.nova-lite-v1:0"): {"in": 0.06, "cached": 0.015, "cache_write": 0.06, "out": 0.24},
+    ("bedrock", "amazon.nova-lite-v1:0"): {"in": 0.06, "cached": 0.015, "cache_write": 0.06, "out": 0.24},
+    ("bedrock", "us.amazon.nova-micro-v1:0"): {"in": 0.035, "cached": 0.00875, "cache_write": 0.035, "out": 0.14},
+    ("bedrock", "amazon.nova-micro-v1:0"): {"in": 0.035, "cached": 0.00875, "cache_write": 0.035, "out": 0.14},
 }
 
 _tl = threading.local()
@@ -80,6 +103,60 @@ class RecordingClient:
         self._real = real
         self.api_key = real.api_key
         self.chat = _Chat(real.chat)
+
+
+class RecordingBedrockClient:
+    """boto3 bedrock-runtime クライアントのラッパー。トークン数・時間・再試行を記録する"""
+
+    def __init__(self, real):
+        self._real = real
+
+    def converse(self, **kw):
+        model_id = kw.get("modelId")
+        last_exc = None
+        for attempt in range(BEDROCK_MAX_RETRIES + 1):
+            t0 = time.time()
+            try:
+                resp = self._real.converse(**kw)
+                u = resp.get("usage") or {}
+                in_tok = int(u.get("inputTokens", 0) or 0)
+                out_tok = int(u.get("outputTokens", 0) or 0)
+                cache_read = int(u.get("cacheReadInputTokenCount", 0) or 0)
+                cache_write = int(u.get("cacheWriteInputTokenCount", 0) or 0)
+                _calls().append({
+                    "api": "bedrock",
+                    "model": model_id,
+                    "in": in_tok,
+                    "cached": cache_read,
+                    "cache_write": cache_write,
+                    "out": out_tok,
+                    "sec": round(time.time() - t0, 3),
+                    "status": 200,
+                })
+                return resp
+            except ClientError as e:
+                last_exc = e
+                err = e.response.get("Error") or {}
+                code = err.get("Code", "ClientError")
+                http_status = (e.response.get("ResponseMetadata") or {}).get("HTTPStatusCode", 500)
+                rec = {
+                    "api": "bedrock",
+                    "model": model_id,
+                    "in": 0,
+                    "cached": 0,
+                    "cache_write": 0,
+                    "out": 0,
+                    "sec": round(time.time() - t0, 3),
+                    "status": http_status,
+                    "error_code": code,
+                }
+                _calls().append(rec)
+                if code not in BEDROCK_TRANSIENT_CODES or attempt == BEDROCK_MAX_RETRIES:
+                    raise
+                wait = min(20.0, (1.5 * (2 ** attempt)) + random.uniform(0.0, 0.8))
+                rec["retry_wait_sec"] = round(wait, 3)
+                time.sleep(wait)
+        raise last_exc  # pragma: no cover
 
 
 _real_post = requests.post
@@ -162,6 +239,8 @@ def load_api_key() -> str:
 
 _client = None
 _client_lock = threading.Lock()
+_bedrock_clients: dict[str, RecordingBedrockClient] = {}
+_bedrock_lock = threading.Lock()
 
 
 def get_client(prompts_from_head: bool = False) -> RecordingClient:
@@ -173,27 +252,67 @@ def get_client(prompts_from_head: bool = False) -> RecordingClient:
     return _client
 
 
+def get_bedrock_client(region: str | None = None, prompts_from_head: bool = False) -> RecordingBedrockClient:
+    resolved_region = (
+        region
+        or os.environ.get("BEDROCK_REGION")
+        or os.environ.get("AWS_DEFAULT_REGION")
+        or os.environ.get("AWS_REGION")
+        or "us-east-1"
+    )
+    with _bedrock_lock:
+        if resolved_region not in _bedrock_clients:
+            install_patches(prompts_from_head)
+            real = boto3.client(
+                "bedrock-runtime",
+                region_name=resolved_region,
+                config=Config(connect_timeout=5, read_timeout=45, retries={"max_attempts": 1}),
+            )
+            _bedrock_clients[resolved_region] = RecordingBedrockClient(real)
+        return _bedrock_clients[resolved_region]
+
+
 def cost_of(calls: list[dict]) -> float:
     total = 0.0
     for c in calls:
         p = PRICES.get((c.get("api"), c.get("model")))
         if not p:
             continue
+        in_tok = c.get("in", 0) or 0
         cached = c.get("cached", 0) or 0
-        total += ((c.get("in", 0) - cached) * p["in"] + cached * p["cached"] + c.get("out", 0) * p["out"]) / 1e6
+        cache_write = c.get("cache_write", 0) or 0
+        out_tok = c.get("out", 0) or 0
+        if c.get("api") == "bedrock":
+            # Bedrock Converse usage: inputTokens is uncached input tokens (separate from cacheRead/cacheWrite)
+            total += (
+                in_tok * p["in"]
+                + cached * p["cached"]
+                + cache_write * p.get("cache_write", p["in"])
+                + out_tok * p["out"]
+            ) / 1e6
+        else:
+            total += ((in_tok - cached) * p["in"] + cached * p["cached"] + out_tok * p["out"]) / 1e6
     return total
 
 
 def detect(text: str, mode: str = "decisions", model: str | None = None, retries: int = 2,
-           prompts_from_head: bool = False) -> dict:
+           prompts_from_head: bool = False, region: str | None = None) -> dict:
     """本番の ViolationDetector で 1 投稿を判定し、評価用の結果を返す（判定の失敗は error に入る）"""
     model = model or MODELS[mode]
-    client = get_client(prompts_from_head)
+    use_bedrock = mode == "bedrock" or vd._is_bedrock_model(model)
+    openai_client = None if use_bedrock else get_client(prompts_from_head)
+    bedrock_client = get_bedrock_client(region=region, prompts_from_head=prompts_from_head) if use_bedrock else None
     last_err = ""
     calls: list = []
     for attempt in range(retries + 1):
         _tl.calls = []
-        det = vd.ViolationDetector(openai_client=client, judge_model=model, detection_mode=mode)
+        det = vd.ViolationDetector(
+            openai_client=openai_client,
+            judge_model=model,
+            detection_mode=mode,
+            bedrock_client=bedrock_client,
+            bedrock_region=region,
+        )
         t0 = time.time()
         try:
             res = det.detect(text)
@@ -206,9 +325,12 @@ def detect(text: str, mode: str = "decisions", model: str | None = None, retries
             last_err = res.reason[:300]
             continue
         dec = next((c for c in calls if c.get("api") == "decisions" and c.get("status") == 200), {})
+        article_top3 = dec.get("article_top3")
+        if article_top3 is None and res.candidates:
+            article_top3 = [[cid, 0.0] for cid in res.candidates[:3]]
         return {"error": None, "is_violation": bool(res.is_violation), "article_id": res.article_id,
                 "confidence": res.confidence, "method": res.method, "latency_sec": sec,
-                "attempts": attempt + 1, "p_warn": dec.get("p_warn"), "article_top3": dec.get("article_top3"),
+                "attempts": attempt + 1, "p_warn": dec.get("p_warn"), "article_top3": article_top3,
                 "calls": calls, "cost_usd": round(cost_of(calls), 7)}
     return {"error": last_err, "is_violation": None, "article_id": None, "confidence": None, "method": None,
             "latency_sec": None, "attempts": retries + 1, "p_warn": None, "article_top3": None,
