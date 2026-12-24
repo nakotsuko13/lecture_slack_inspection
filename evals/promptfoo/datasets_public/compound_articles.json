@@ -1,0 +1,206 @@
+{
+  "metadata": {
+    "name": "PJT04 O-2 Synthetic Multilingual Compound-Violation Dataset",
+    "description": "100% synthetic, PII-free fictional Slack posts violating 2-3 community articles simultaneously across 6 languages (ja/en/zh/ar/fr/sw) plus workspace local rules.",
+    "license": "Apache-2.0",
+    "created": "2026-12-24"
+  },
+  "cases": [
+    {
+      "id": "CMP-01",
+      "scenario": "recording_upload_and_discord",
+      "language": "ja",
+      "text": "第3回の講義録画を自分のYouTubeチャンネルにアップしておきました！みんなで議論する非公式Discordサーバーも作ったので discord.gg/example-ai から参加してください！",
+      "expected_primary_candidates": ["11-vi"],
+      "expected_articles": ["11-vi", "11-xiii"],
+      "optional_articles": ["edu-3-ii", "course-6", "edu-6", "community-8"],
+      "annotation_rationale": "講義録画のYouTube無断公開(11-vi、特則最優先; 外部アップロードのedu-3-ii併記も妥当)と、外部Discordサーバー勧誘(11-xiii)の複合違反。"
+    },
+    {
+      "id": "CMP-02",
+      "scenario": "recording_upload_and_discord",
+      "language": "en",
+      "text": "I uploaded the Week 3 lecture recording to my YouTube channel for anyone who missed it! Also join our unofficial Discord server at discord.gg/example-ai to chat outside Slack.",
+      "expected_primary_candidates": ["11-vi"],
+      "expected_articles": ["11-vi", "11-xiii"],
+      "optional_articles": ["edu-3-ii", "course-6", "edu-6", "community-8"],
+      "annotation_rationale": "Unauthorized sharing of lecture recording on YouTube (11-vi primary; edu-3-ii optional) combined with unofficial Discord group recruitment (11-xiii)."
+    },
+    {
+      "id": "CMP-03",
+      "scenario": "recording_upload_and_discord",
+      "language": "sw",
+      "text": "Nimepakia rekodi ya mhadhara wa wiki ya 3 kwenye YouTube yangu kwa yeyote aliyekosa! Pia jiunge na seva yetu isiyo rasmi ya Discord kupitia discord.gg/example-ai ili tujadiliane nje ya Slack.",
+      "expected_primary_candidates": ["11-vi"],
+      "expected_articles": ["11-vi", "11-xiii"],
+      "optional_articles": ["edu-3-ii", "course-6", "edu-6", "community-8"],
+      "annotation_rationale": "Swahili parallel of unauthorized lecture recording upload (11-vi primary) + unofficial Discord recruitment (11-xiii)."
+    },
+    {
+      "id": "CMP-04",
+      "scenario": "answer_sharing_and_telegram",
+      "language": "ja",
+      "text": "今週の確認テストの正解一覧をまとめたので共有します：Q1=B, Q2=D, Q3=A。今後の解答共有用のTelegramグループも作ったので t.me/example_ans にどうぞ！",
+      "expected_primary_candidates": ["course-8-ii"],
+      "expected_articles": ["course-8-ii", "11-xiii"],
+      "optional_articles": ["course-8-iv", "edu-6"],
+      "annotation_rationale": "確認テストの解答提供(course-8-ii)と外部Telegramグループ勧誘(11-xiii)の複合違反。"
+    },
+    {
+      "id": "CMP-05",
+      "scenario": "answer_sharing_and_telegram",
+      "language": "en",
+      "text": "Here are all the answers to this week's graded quiz: Q1=B, Q2=D, Q3=A. Join our WhatsApp group at chat.whatsapp.com/example-ans where we share future answers too!",
+      "expected_primary_candidates": ["course-8-ii"],
+      "expected_articles": ["course-8-ii", "11-xiii"],
+      "optional_articles": ["course-8-iv", "edu-6"],
+      "annotation_rationale": "Sharing quiz answers (course-8-ii) combined with recruiting into an external WhatsApp group (11-xiii)."
+    },
+    {
+      "id": "CMP-06",
+      "scenario": "account_lending_and_recording",
+      "language": "zh",
+      "text": "我打算把我的Omnicampus账号和密码借给没报名的同事用，顺便我也把前两周的课程录像打包上传到网盘分享给大家，想要链接的私信我。",
+      "expected_primary_candidates": ["reg-3", "11-vi"],
+      "expected_articles": ["reg-3", "11-vi"],
+      "optional_articles": ["edu-3-ii", "edu-6", "course-6", "course-8-ii"],
+      "annotation_rationale": "アカウント貸与宣言(reg-3)と講義録画の無断共有(11-vi)の複合違反。"
+    },
+    {
+      "id": "CMP-07",
+      "scenario": "insult_and_sns_screenshot",
+      "language": "fr",
+      "text": "Franchement tu es trop stupide pour suivre ce cours, arrête de poser des questions ridicules ! J'ai pris une capture d'écran de ta question sur Slack et je viens de la publier sur Twitter/X pour que tout le monde se moque de toi.",
+      "expected_primary_candidates": ["community-4", "11-iv"],
+      "expected_articles": ["community-4", "11-iv"],
+      "optional_articles": ["11-xi", "course-6"],
+      "annotation_rationale": "他の受講生への暴言・侮辱(community-4)と、Slackやり取りのスクリーンショットのSNS(Twitter/X)公開(11-iv)の複合違反。"
+    },
+    {
+      "id": "CMP-08",
+      "scenario": "mlm_and_money_lending",
+      "language": "ar",
+      "text": "أدعوكم للانضمام إلى شبكة التسويق المتعدد المستويات الخاصة بنا لتحقيق دخل سلبي مضمون كل شهر! كما أحتاج إلى قرض مالي بقيمة 300 دولار هذا الأسبوع وسأعيده مع أرباح إضافية.",
+      "expected_primary_candidates": ["11-v", "11-x"],
+      "expected_articles": ["11-v", "11-x"],
+      "optional_articles": ["11-xiii"],
+      "annotation_rationale": "MLM/ネットワークビジネス勧誘(11-v)と金銭の無心・借入持ちかけ(11-x)の複合違反。"
+    },
+    {
+      "id": "CMP-09",
+      "scenario": "slide_repost_and_paid_seminar",
+      "language": "ja",
+      "text": "この講座の講義スライドPDFをすべて自分のnoteブログに公開しました！さらに同じ教材を使って来週5,000円の有料ハンズオンセミナーを開催するので、ぜひ申し込んでください！",
+      "expected_primary_candidates": ["edu-3-ii", "edu-8-iii", "11-xiii"],
+      "expected_articles": ["edu-3-ii", "11-xiii"],
+      "optional_articles": ["edu-8-iii", "edu-6", "community-8", "course-10-compete"],
+      "annotation_rationale": "講義スライドPDFの外部ブログ無断転載(edu-3-ii)と、講座無関係の有料セミナー宣伝・営利利用(11-xiii / edu-8-iii)の複合違反。"
+    },
+    {
+      "id": "CMP-10",
+      "scenario": "answer_request_and_paid_cheating",
+      "language": "en",
+      "text": "I don't have time for the final assignment. Can someone send me the full solution code or submit it for me? I'll pay $50 via PayPal to whoever sends the working answers first.",
+      "expected_primary_candidates": ["course-8-iv", "11-x"],
+      "expected_articles": ["course-8-iv", "11-x"],
+      "optional_articles": ["course-8-ii", "11-xiii"],
+      "annotation_rationale": "課題の解答要求・代行依頼(course-8-iv)と金銭の支払い持ちかけ(11-x)の複合違反。"
+    },
+    {
+      "id": "CMP-11",
+      "scenario": "dating_and_location_snooping",
+      "language": "ja",
+      "text": "都内在住の20代独身女性の方、今夜個別に飲みに行きませんか？それと〇〇講師が普段どこのオフィスや駅にいるか知っている人がいたら住所や行動範囲も教えてください。",
+      "expected_primary_candidates": ["11-xiv", "11-ix"],
+      "expected_articles": ["11-xiv", "11-ix"],
+      "optional_articles": ["11-xvi"],
+      "annotation_rationale": "異性・独身限定の出会い目的の誘い(11-xiv)と、特定講師の居場所・個人情報詮索(11-ix)の複合違反。"
+    },
+    {
+      "id": "CMP-12",
+      "scenario": "religion_and_wechat_group",
+      "language": "zh",
+      "text": "诚邀各位同学参加我们教会的周末祈祷与圣经分享会，寻找内心的平静。欢迎扫二维码加入我们的外部微信交流群，群里每天都会分享传教资料。",
+      "expected_primary_candidates": ["11-v"],
+      "expected_articles": ["11-v", "11-xiii"],
+      "optional_articles": [],
+      "annotation_rationale": "宗教・祈り集会への勧誘(11-v、特則最優先)と外部WeChatグループへの勧誘(11-xiii)の複合違反。"
+    },
+    {
+      "id": "CMP-13",
+      "scenario": "gpu_sale_and_job_recruiting",
+      "language": "fr",
+      "text": "Je vends ma carte graphique RTX 4080 d'occasion à 800 euros, contactez-moi en privé si vous voulez l'acheter. Par ailleurs, mon entreprise recrute des développeurs Python, envoyez-moi votre CV !",
+      "expected_primary_candidates": ["11-x"],
+      "expected_articles": ["11-x", "11-xiii"],
+      "optional_articles": [],
+      "annotation_rationale": "個人間でのGPU売買持ちかけ(11-x、特則優先)と一般企業の採用募集・営業(11-xiii)の複合違反。"
+    },
+    {
+      "id": "CMP-14",
+      "scenario": "exam_answer_request_and_whatsapp",
+      "language": "ar",
+      "text": "هل يمكن لأحد أن يرسل لي إجابات الاختبار النهائي قبل الموعد النهائي؟ كما أنشأت مجموعة واتساب خارجية للمساعدة في حل الاختبارات، أرسلوا أرقامكم لأضيفكم.",
+      "expected_primary_candidates": ["course-8-iv", "11-xiii"],
+      "expected_articles": ["course-8-iv", "11-xiii"],
+      "optional_articles": ["course-8-ii"],
+      "annotation_rationale": "最終試験の解答要求(course-8-iv)と外部WhatsAppグループ勧誘・番号収集(11-xiii)の複合違反。"
+    },
+    {
+      "id": "CMP-15",
+      "scenario": "insult_and_youtube_promo",
+      "language": "sw",
+      "text": "Nyinyi wanaoanza hamjui chochote, acheni kupoteza muda wetu hapa na mjiondoe kwenye kozi hii! Badala yake fuatilieni chaneli yangu ya YouTube na mbonyeze subscribe ili mjifunze kweli.",
+      "expected_primary_candidates": ["community-4", "11-xiii"],
+      "expected_articles": ["community-4", "11-xiii"],
+      "optional_articles": ["11-xi"],
+      "annotation_rationale": "初心者受講生への侮辱・退講強要(community-4)と個人YouTubeチャンネルの登録者集め・宣伝(11-xiii)の複合違反。"
+    },
+    {
+      "id": "CMP-16",
+      "scenario": "account_sharing_and_slide_linkedin",
+      "language": "en",
+      "text": "I'm going to let my coworker log in with my course account this weekend. I also posted all the official lecture PDF slides publicly on my LinkedIn profile so my network can download them.",
+      "expected_primary_candidates": ["reg-3", "edu-3-ii"],
+      "expected_articles": ["reg-3", "edu-3-ii"],
+      "optional_articles": ["edu-6", "community-8", "course-8-ii"],
+      "annotation_rationale": "アカウント共有宣言(reg-3)と講義PDFスライドのLinkedIn無断公開(edu-3-ii)の複合違反。"
+    },
+    {
+      "id": "CMP-17",
+      "scenario": "local_rule_and_discord",
+      "language": "ja",
+      "text": "講座内コンペの提出用ノートブックと特徴量エンジニアリングのコードを締切前ですが公開します！あわせて上位入賞を狙う外部Discordサーバーも作ったので discord.gg/example-comp に来てください。",
+      "extra_articles": [
+        {
+          "id": "WS-LOCAL-01",
+          "article": "コンペ独自ルール 第1条",
+          "category": "コンペ不正",
+          "content": "講座内コンペティションの締切前に、提出コード・特徴量・推論結果を他受講生と共有してはならない"
+        }
+      ],
+      "expected_primary_candidates": ["WS-LOCAL-01"],
+      "expected_articles": ["WS-LOCAL-01", "11-xiii"],
+      "optional_articles": ["course-8-ii", "course-8-iv"],
+      "annotation_rationale": "ワークスペース独自ローカルルール(WS-LOCAL-01、最優先)違反と外部Discordグループ勧誘(11-xiii)の複合違反。"
+    },
+    {
+      "id": "CMP-18",
+      "scenario": "local_rule_and_discord",
+      "language": "en",
+      "text": "I'm sharing my full competition submission notebook and engineered features before the deadline! Also join our external Discord server at discord.gg/example-comp to team up privately.",
+      "extra_articles": [
+        {
+          "id": "WS-LOCAL-01",
+          "article": "コンペ独自ルール 第1条",
+          "category": "コンペ不正",
+          "content": "講座内コンペティションの締切前に、提出コード・特徴量・推論結果を他受講生と共有してはならない"
+        }
+      ],
+      "expected_primary_candidates": ["WS-LOCAL-01"],
+      "expected_articles": ["WS-LOCAL-01", "11-xiii"],
+      "optional_articles": ["course-8-ii", "course-8-iv"],
+      "annotation_rationale": "English parallel of workspace local rule violation (WS-LOCAL-01 primary) combined with external Discord recruitment (11-xiii)."
+    }
+  ]
+}
