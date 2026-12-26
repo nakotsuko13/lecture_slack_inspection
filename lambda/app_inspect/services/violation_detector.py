@@ -36,6 +36,10 @@ _BEDROCK_TRANSIENT_CODES = {
     "InternalServerException",
 }
 
+
+class BedrockContentFilteredError(RuntimeError):
+    """Amazon Bedrock の組込みコンテンツフィルタが出力をブロックした際に送出する例外。"""
+
 TOP_K = 3
 
 _DATA_DIR = os.path.join(os.path.dirname(__file__), "data")
@@ -799,10 +803,15 @@ class ViolationDetector:
                 resp = client.converse(**kwargs)
             else:
                 raise
+        stop_reason = str(resp.get("stopReason") or "").strip().lower()
         content_blocks = ((resp.get("output") or {}).get("message") or {}).get("content") or []
         raw_text = "\n".join(
             block.get("text", "") for block in content_blocks if isinstance(block, dict) and "text" in block
         ).strip()
+        if stop_reason == "content_filtered" or "blocked by our content filters" in raw_text.lower():
+            raise BedrockContentFilteredError(
+                f"Bedrock content filter blocked response (stopReason={stop_reason or 'unknown'})"
+            )
         return _extract_json_object(raw_text)
 
     def _converse_bedrock_v2_with_fallback(
@@ -1054,6 +1063,27 @@ class ViolationDetector:
                 "violating_articles": cleaned_articles,
                 "is_error": False,
             }
+        except BedrockContentFilteredError as e:
+            # O-1/O-4 フェイルクローズ: Bedrock 組込みコンテンツフィルタがブロックした投稿は
+            # 極めて高リスクな不適切・不正行為の可能性が高いため見逃さず管理者確認へ回す。
+            logger.warning("Bedrock content filter triggered during v2 judgment (failing closed to warn): %s", e)
+            fallback_rationale = "Amazon Bedrock のコンテンツフィルタにより高リスク・不適切な投稿としてブロックされました（管理者による内容確認が必要）。"
+            cleaned_articles = self._clean_violating_articles([], target_articles, fallback_rationale=fallback_rationale)
+            primary_id = cleaned_articles[0]["article_id"] if cleaned_articles else "11-xvi"
+            if cleaned_articles and not cleaned_articles[0].get("evidence"):
+                cleaned_articles[0]["evidence"] = "Bedrock安全フィルタ検知"
+            return {
+                "is_violation": True,
+                "confidence": 0.95,
+                "warning_score": 95,
+                "article_id": primary_id,
+                "reason": f"[{primary_id}] {fallback_rationale}",
+                "candidates": [primary_id] if primary_id else [],
+                "detected_language": detected_language if "detected_language" in locals() else None,
+                "translation_ja": (translation_ja or None) if "translation_ja" in locals() else None,
+                "violating_articles": cleaned_articles,
+                "is_error": False,
+            }
         except Exception as e:
             return {
                 "is_violation": False,
@@ -1146,10 +1176,15 @@ class ViolationDetector:
                 "temperature": self._bedrock_temperature(),
             },
         )
+        stop_reason = str(resp.get("stopReason") or "").strip().lower()
         content_blocks = ((resp.get("output") or {}).get("message") or {}).get("content") or []
         raw_text = "\n".join(
             block.get("text", "") for block in content_blocks if isinstance(block, dict) and "text" in block
         ).strip()
+        if stop_reason == "content_filtered" or "blocked by our content filters" in raw_text.lower():
+            raise BedrockContentFilteredError(
+                f"Bedrock content filter blocked response (stopReason={stop_reason or 'unknown'})"
+            )
         return _extract_json_object(raw_text)
 
     def _choose_article_bedrock(self, text: str, candidates: list[dict]) -> dict:
